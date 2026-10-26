@@ -51,24 +51,44 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
                     continue
                 seen_paths.add(abs_str)
 
-                # Inspect config if available
-                arch = "Unknown"
+                # Inspect model with HFModelResolver
+                try:
+                    from llmrt.models.hf_resolver import HFModelResolver
+                    prof = HFModelResolver.resolve(path)
+                    arch = prof.architecture
+                    is_moe = prof.is_moe
+                    num_experts = prof.num_experts if prof.is_moe else None
+                    active_experts = prof.top_k if prof.is_moe else None
+                    moe_schema = prof.moe_schema
+                    repo_id = prof.repo_id or path.name
+                except Exception:
+                    prof = None
+                    arch = "Unknown"
+                    is_moe = False
+                    num_experts = None
+                    active_experts = None
+                    moe_schema = "dense"
+                    repo_id = path.name
+
                 num_layers = None
                 hidden_dim = None
                 num_heads = None
-                num_experts = None
-                active_experts = None
 
                 if has_config:
                     try:
                         with open(path / "config.json", "r", encoding="utf-8") as f:
                             cfg = json.load(f)
-                            arch = cfg.get("architectures", ["Unknown"])[0] if cfg.get("architectures") else cfg.get("model_type", "Unknown")
+                            if arch == "Unknown":
+                                arch = cfg.get("architectures", ["Unknown"])[0] if cfg.get("architectures") else cfg.get("model_type", "Unknown")
                             num_layers = cfg.get("num_hidden_layers", cfg.get("n_layer"))
                             hidden_dim = cfg.get("hidden_size", cfg.get("n_embd"))
                             num_heads = cfg.get("num_attention_heads", cfg.get("n_head"))
-                            num_experts = cfg.get("num_experts", cfg.get("n_routed_experts"))
-                            active_experts = cfg.get("num_experts_per_tok", cfg.get("num_active_experts"))
+                            if num_experts is None:
+                                num_experts = cfg.get("num_experts", cfg.get("num_local_experts", cfg.get("n_routed_experts")))
+                            if active_experts is None:
+                                active_experts = cfg.get("num_experts_per_tok", cfg.get("num_experts_per_token", cfg.get("num_active_experts")))
+                            if not is_moe and num_experts and num_experts > 1:
+                                is_moe = True
                     except Exception as e:
                         logger.debug("Failed to read config for %s: %e", path, e)
 
@@ -84,16 +104,16 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
                 elif any("mlx" in str(f).lower() for f in files) or "mlx" in path.name.lower():
                     fmt = "mlx-quantized"
 
-                is_moe = (num_experts is not None and num_experts > 1)
-
                 discovered.append({
                     "id": path.name,
                     "name": path.name,
+                    "repo_id": repo_id,
                     "path": abs_str,
                     "format": fmt,
                     "architecture": arch,
                     "size_gb": round(total_gb, 2),
                     "is_moe": is_moe,
+                    "moe_schema": moe_schema,
                     "num_layers": num_layers,
                     "hidden_dim": hidden_dim,
                     "num_heads": num_heads,

@@ -126,6 +126,18 @@ class LLMRTEngine:
             logger.info("Switching model to: %s", new_config.model_path)
             self.config = new_config
             self.model_name = new_config.model_path
+
+            # Disambiguate and enrich model via HFModelResolver
+            try:
+                from llmrt.models.hf_resolver import HFModelResolver
+                prof = HFModelResolver.resolve(new_config.model_path)
+                self.model_profile = prof
+                if prof.is_moe and prof.repetition_penalty > 1.0 and new_config.repetition_penalty == 1.0:
+                    new_config.repetition_penalty = prof.repetition_penalty
+            except Exception as e:
+                logger.debug("HFModelResolver resolution skipped: %s", e)
+                self.model_profile = None
+
             self.model = CausalLM.from_pretrained(
                 new_config.model_path,
                 device_capacity_bytes=new_config.device_capacity_bytes,
@@ -231,11 +243,19 @@ class LLMRTEngine:
         return max(1, len(text.split()))
 
     def _call_generate_stream(
-        self, prompt: str, max_new_tokens: int, rep_pen: float
+        self, prompt: str, max_new_tokens: int, rep_pen: float, temperature: float | None = None
     ) -> Generator[str, None, None]:
         """Safely invoke generate_stream with inspect check for parameter compatibility."""
         if self.model is None:
             raise RuntimeError("No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+
+        # Ensure current request thread is bound to MLX default device stream
+        try:
+            import mlx.core as mx
+            mx.set_default_device(mx.default_device())
+        except Exception:
+            pass
+
         import inspect
         kwargs: dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
@@ -244,6 +264,13 @@ class LLMRTEngine:
         sig = inspect.signature(self.model.generate_stream)
         if "repetition_penalty" in sig.parameters:
             kwargs["repetition_penalty"] = rep_pen
+        if "temperature" in sig.parameters:
+            temp = temperature if temperature is not None else getattr(self.config, "temperature", 0.7)
+            kwargs["temperature"] = temp
+        if "top_p" in sig.parameters:
+            kwargs["top_p"] = getattr(self.config, "top_p", 0.95)
+        if "top_k" in sig.parameters:
+            kwargs["top_k"] = getattr(self.config, "top_k", 20)
         return self.model.generate_stream(prompt, **kwargs)
 
     def generate_sync(
@@ -341,6 +368,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         """Route GET requests: /, /health, /v1/models, /api/models."""
+        try:
+            import mlx.core as mx
+            mx.set_default_device(mx.default_device())
+        except Exception:
+            pass
+
         parsed_path = self.path.split("?")[0].rstrip("/")
         if parsed_path == "":
             parsed_path = "/"
@@ -358,6 +391,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """Route POST requests: /v1/chat/completions, /v1/completions, /v1/messages, /api/models/load."""
+        try:
+            import mlx.core as mx
+            mx.set_default_device(mx.default_device())
+        except Exception:
+            pass
+
         parsed_path = self.path.split("?")[0].rstrip("/")
 
         # Check API key if configured

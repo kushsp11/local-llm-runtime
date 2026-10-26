@@ -26,6 +26,7 @@ class MoESchema(str, Enum):
     MIXTRAL = "mixtral"
     QWEN = "qwen"
     DEEPSEEK = "deepseek"
+    FLINT = "flint"
     DENSE = "dense"
 
 
@@ -46,7 +47,58 @@ class MoETensorMapper:
         arch = str(cfg_dict.get("architecture", "")).lower()
         model_type = str(cfg_dict.get("model_type", "")).lower()
 
-        # Check 1: Mixtral patterns
+        # Connect with HFModelResolver if source path or model name is present
+        source_dir = None
+        if manifest.source_files and len(manifest.source_files) > 0:
+            source_dir = manifest.source_files[0].parent
+        elif manifest.metadata.get("model_dir"):
+            source_dir = manifest.metadata["model_dir"]
+
+        identifier = source_dir or manifest.model_name
+        if identifier:
+            try:
+                from llmrt.models.hf_resolver import HFModelResolver
+                prof = HFModelResolver.resolve(identifier)
+                if prof.is_moe:
+                    schema_map = {
+                        "flint": MoESchema.FLINT,
+                        "qwen": MoESchema.QWEN,
+                        "mixtral": MoESchema.MIXTRAL,
+                        "deepseek": MoESchema.DEEPSEEK,
+                    }
+                    resolved_schema = schema_map.get(prof.moe_schema, MoESchema.FLINT if "flint" in prof.architecture.lower() else MoESchema.QWEN)
+                    has_shared = any("shared_expert" in name for name in tensor_names) or prof.has_shared_expert
+                    num_experts = int(cfg_dict.get("num_experts") or cfg_dict.get("num_local_experts") or prof.num_experts)
+                    top_k = int(cfg_dict.get("num_experts_per_tok") or cfg_dict.get("top_k") or prof.top_k)
+                    return resolved_schema, {
+                        "num_experts": num_experts,
+                        "top_k": top_k,
+                        "has_shared_expert": has_shared,
+                        "scoring_func": prof.scoring_func,
+                        "norm_topk_prob": prof.norm_topk_prob,
+                    }
+            except Exception:
+                pass
+
+        # Fallback Check 1: Flint patterns (sigmoid router, 3D stacked switch_mlp, or flint name)
+        is_flint = (
+            "flint" in arch
+            or "flint" in model_type
+            or any("switch_mlp" in name for name in tensor_names)
+        )
+        if is_flint:
+            num_experts = int(cfg_dict.get("num_experts") or cfg_dict.get("num_local_experts") or 256)
+            top_k = int(cfg_dict.get("num_experts_per_tok") or cfg_dict.get("top_k") or 6)
+            has_shared = any("shared_expert" in name for name in tensor_names)
+            return MoESchema.FLINT, {
+                "num_experts": num_experts,
+                "top_k": top_k,
+                "has_shared_expert": has_shared,
+                "scoring_func": "sigmoid",
+                "norm_topk_prob": True,
+            }
+
+        # Check 2: Mixtral patterns
         is_mixtral = (
             "mixtral" in arch
             or "mixtral" in model_type
@@ -59,25 +111,16 @@ class MoETensorMapper:
                 "num_experts": num_experts,
                 "top_k": top_k,
                 "has_shared_expert": False,
+                "scoring_func": "softmax",
+                "norm_topk_prob": True,
             }
 
-        # Check 2: Qwen-MoE / Flint / 3D stacked switch_mlp patterns
-        has_moe_tensors = (
-            any("mlp.experts." in name for name in tensor_names)
-            or any("switch_mlp" in name for name in tensor_names)
-            or any("shared_expert" in name for name in tensor_names)
-            or any("block_sparse_moe" in name for name in tensor_names)
-        )
+        # Check 3: Qwen-MoE patterns
         is_qwen_moe = (
-            ("qwen" in arch or "qwen" in model_type or "flint" in arch or "flint" in model_type)
-            and (
-                "moe" in arch
-                or "moe" in model_type
-                or "flint" in model_type
-                or has_moe_tensors
-            )
+            ("qwen" in arch or "qwen" in model_type)
+            and ("moe" in arch or "moe" in model_type or any("mlp.experts." in name for name in tensor_names))
         )
-        if is_qwen_moe or any("mlp.experts." in name for name in tensor_names) or any("switch_mlp" in name for name in tensor_names):
+        if is_qwen_moe or any("mlp.experts." in name for name in tensor_names):
             num_experts = int(cfg_dict.get("num_experts") or cfg_dict.get("num_local_experts") or 60)
             top_k = int(cfg_dict.get("num_experts_per_tok") or cfg_dict.get("top_k") or 4)
             has_shared = any("shared_expert" in name for name in tensor_names)
@@ -85,9 +128,11 @@ class MoETensorMapper:
                 "num_experts": num_experts,
                 "top_k": top_k,
                 "has_shared_expert": has_shared,
+                "scoring_func": "softmax",
+                "norm_topk_prob": True,
             }
 
-        # Check 3: DeepSeek patterns
+        # Check 4: DeepSeek patterns
         if "deepseek" in arch or "deepseek" in model_type:
             num_experts = int(cfg_dict.get("n_routed_experts") or cfg_dict.get("num_experts") or 64)
             top_k = int(cfg_dict.get("num_experts_per_tok") or cfg_dict.get("top_k") or 6)
@@ -96,16 +141,18 @@ class MoETensorMapper:
                 "num_experts": num_experts,
                 "top_k": top_k,
                 "has_shared_expert": has_shared,
+                "scoring_func": "softmax",
+                "norm_topk_prob": True,
             }
 
-        return MoESchema.DENSE, {"num_experts": 0, "top_k": 0, "has_shared_expert": False}
+        return MoESchema.DENSE, {"num_experts": 0, "top_k": 0, "has_shared_expert": False, "scoring_func": "softmax", "norm_topk_prob": True}
 
     @staticmethod
     def get_router_gate_name(schema: MoESchema, layer_idx: int) -> str:
         """Return the manifest tensor name for layer L's gating router."""
         if schema == MoESchema.MIXTRAL:
             return f"model.layers.{layer_idx}.block_sparse_moe.gate.weight"
-        elif schema in (MoESchema.QWEN, MoESchema.DEEPSEEK):
+        elif schema in (MoESchema.FLINT, MoESchema.QWEN, MoESchema.DEEPSEEK):
             return f"model.layers.{layer_idx}.mlp.gate.weight"
         raise ValueError(f"Schema {schema} does not have an MoE router")
 
@@ -127,8 +174,14 @@ class MoETensorMapper:
             # Alternative format: gate_proj, up_proj, down_proj
             return (f"{pfx}.gate_proj.weight", f"{pfx}.up_proj.weight", f"{pfx}.down_proj.weight")
 
-        elif schema in (MoESchema.QWEN, MoESchema.DEEPSEEK):
+        elif schema in (MoESchema.FLINT, MoESchema.QWEN, MoESchema.DEEPSEEK):
             pfx = f"model.layers.{layer_idx}.mlp.experts.{expert_idx}"
+            if f"{pfx}.gate_proj.weight" in index:
+                return (f"{pfx}.gate_proj.weight", f"{pfx}.up_proj.weight", f"{pfx}.down_proj.weight")
+            # 3D stacked switch_mlp format
+            s_pfx = f"model.layers.{layer_idx}.mlp.switch_mlp"
+            if f"{s_pfx}.gate_proj.weight" in index:
+                return (f"{s_pfx}.gate_proj.weight", f"{s_pfx}.up_proj.weight", f"{s_pfx}.down_proj.weight")
             return (f"{pfx}.gate_proj.weight", f"{pfx}.up_proj.weight", f"{pfx}.down_proj.weight")
 
         raise ValueError(f"Schema {schema} does not have expert slices")

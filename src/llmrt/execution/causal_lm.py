@@ -384,8 +384,11 @@ class CausalLM:
         logits_buf: DeviceBuffer,
         repetition_penalty: float = 1.0,
         history: Sequence[int] | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
     ) -> int:
-        """Deterministic greedy token selection via argmax over vocabulary logits, with optional repetition penalty."""
+        """Token selection via greedy argmax or temperature / top-p / top-k sampling with repetition penalty."""
         backend = self._backend
         if hasattr(backend, "_mx") and backend is not None:
             import mlx.core as mx
@@ -397,13 +400,23 @@ class CausalLM:
                 last_row = arr
 
             if repetition_penalty != 1.0 and history:
-                seen = set(history[-64:]) if len(history) > 64 else set(history)
+                # Check up to 256 past tokens to suppress repetitive loops
+                seen = set(history[-256:]) if len(history) > 256 else set(history)
                 for tid in seen:
                     if 0 <= tid < last_row.shape[0]:
                         val = float(last_row[tid])
                         last_row[tid] = val / repetition_penalty if val > 0 else val * repetition_penalty
 
-            best_idx = mx.argmax(last_row).item()
+            if temperature > 0.0:
+                scaled_logits = last_row / temperature
+                if top_k > 0 and top_k < scaled_logits.shape[0]:
+                    topk_indices = mx.argpartition(scaled_logits, -top_k)[-top_k:]
+                    mask = mx.full(scaled_logits.shape, float("-inf"))
+                    mask[topk_indices] = scaled_logits[topk_indices]
+                    scaled_logits = mask
+                best_idx = mx.random.categorical(scaled_logits).item()
+            else:
+                best_idx = mx.argmax(last_row).item()
             return int(best_idx)
         else:
             raw = backend.transfer_to_host(logits_buf)
@@ -411,7 +424,7 @@ class CausalLM:
             # Take last vocab_size slice
             last_logits = fl[-self.vocab_size :]
             if repetition_penalty != 1.0 and history:
-                seen = set(history[-64:]) if len(history) > 64 else set(history)
+                seen = set(history[-256:]) if len(history) > 256 else set(history)
                 for tid in seen:
                     if 0 <= tid < len(last_logits):
                         val = last_logits[tid]
@@ -503,6 +516,9 @@ class CausalLM:
         token_id: int,
         repetition_penalty: float = 1.0,
         history: Sequence[int] | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
     ) -> tuple[int, DeviceBuffer]:
         """Perform one incremental decode step for token_id.
 
@@ -512,7 +528,14 @@ class CausalLM:
         x_buf = self.embed(token_id)
         h, _ = self.multi_layer_decoder.step(x_buf, self._backend)
         logits_buf = self.compute_logits(h)
-        next_token = self.sample_greedy(logits_buf, repetition_penalty=repetition_penalty, history=history)
+        next_token = self.sample_greedy(
+            logits_buf,
+            repetition_penalty=repetition_penalty,
+            history=history,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+        )
 
         self.decode_token_count += 1
         self.decode_latency_s += time.perf_counter() - t0
@@ -661,6 +684,9 @@ class CausalLM:
         use_batched_prefill: bool = False,
         chunk_size: int | None = None,
         repetition_penalty: float = 1.0,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
     ):
         """Generate tokens autoregressively, yielding each decoded text token in real-time."""
         if max_new_tokens < 0:
@@ -710,7 +736,14 @@ class CausalLM:
             h_last = self.prefill(prompt_ids)
 
         first_logits = self.compute_logits(h_last)
-        first_token = self.sample_greedy(first_logits, repetition_penalty=repetition_penalty, history=prompt_ids)
+        first_token = self.sample_greedy(
+            first_logits,
+            repetition_penalty=repetition_penalty,
+            history=prompt_ids,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+        )
 
         generated_ids: list[int] = [first_token]
         if first_token in stop_set or max_new_tokens == 1:
@@ -731,7 +764,14 @@ class CausalLM:
 
         curr_token = first_token
         while len(generated_ids) < max_new_tokens:
-            next_token, _ = self.decode_step(curr_token, repetition_penalty=repetition_penalty, history=prompt_ids + generated_ids)
+            next_token, _ = self.decode_step(
+                curr_token,
+                repetition_penalty=repetition_penalty,
+                history=prompt_ids + generated_ids,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+            )
             generated_ids.append(next_token)
             if next_token in stop_set:
                 x_eos = self.embed(next_token)

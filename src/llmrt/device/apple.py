@@ -241,11 +241,19 @@ class AppleSiliconDeviceBackend:
                     if hasattr(w, "dtype") and w.dtype == mx.uint8:
                         w = w.view(mx.uint32)
                         mx.eval(w)
+                    scales = qw.scales
+                    biases = qw.biases
+                    if biases is not None and scales is not None and hasattr(biases, "shape") and hasattr(scales, "shape"):
+                        if biases.shape != scales.shape:
+                            if biases.ndim == 1 and biases.shape[0] == scales.shape[0]:
+                                biases = mx.broadcast_to(biases[:, None], scales.shape)
+                            else:
+                                biases = None
                     out = mx.quantized_matmul(
                         x,
                         w,
-                        scales=qw.scales,
-                        biases=qw.biases,
+                        scales=scales,
+                        biases=biases,
                         transpose=True,
                         group_size=qw.group_size,
                         bits=qw.bits,
@@ -431,11 +439,19 @@ class AppleSiliconDeviceBackend:
                     if hasattr(w, "dtype") and w.dtype == mx.uint8:
                         w = w.view(mx.uint32)
                         mx.eval(w)
+                    scales = qw.scales
+                    biases = qw.biases
+                    if biases is not None and scales is not None and hasattr(biases, "shape") and hasattr(scales, "shape"):
+                        if biases.shape != scales.shape:
+                            if biases.ndim == 1 and biases.shape[0] == scales.shape[0]:
+                                biases = mx.broadcast_to(biases[:, None], scales.shape)
+                            else:
+                                biases = None
                     out = mx.quantized_matmul(
                         x,
                         w,
-                        scales=qw.scales,
-                        biases=qw.biases,
+                        scales=scales,
+                        biases=biases,
                         transpose=True,
                         group_size=qw.group_size,
                         bits=qw.bits,

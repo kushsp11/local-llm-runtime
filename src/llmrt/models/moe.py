@@ -89,11 +89,19 @@ class MoERouter:
             if hasattr(w_arr, "dtype") and w_arr.dtype == mx.uint8:
                 w_arr = w_arr.view(mx.uint32)
                 mx.eval(w_arr)
+            scales = w.scales
+            biases = w.biases
+            if biases is not None and scales is not None and hasattr(biases, "shape") and hasattr(scales, "shape"):
+                if biases.shape != scales.shape:
+                    if biases.ndim == 1 and biases.shape[0] == scales.shape[0]:
+                        biases = mx.broadcast_to(biases[:, None], scales.shape)
+                    else:
+                        biases = None
             logits = mx.quantized_matmul(
                 hidden_state,
                 w_arr,
-                scales=w.scales,
-                biases=w.biases,
+                scales=scales,
+                biases=biases,
                 transpose=True,
                 group_size=w.group_size,
                 bits=w.bits,
@@ -179,11 +187,19 @@ class ExpertSlice:
                 if hasattr(w_arr, "dtype") and w_arr.dtype == mx.uint8:
                     w_arr = w_arr.view(mx.uint32)
                 mx.eval(w_arr)
+                scales = handle.scales
+                biases = handle.biases
+                if biases is not None and scales is not None and hasattr(biases, "shape") and hasattr(scales, "shape"):
+                    if biases.shape != scales.shape:
+                        if biases.ndim == 1 and biases.shape[0] == scales.shape[0]:
+                            biases = mx.broadcast_to(biases[:, None], scales.shape)
+                        else:
+                            biases = None
                 return mx.quantized_matmul(
                     inp,
                     w_arr,
-                    scales=handle.scales,
-                    biases=handle.biases,
+                    scales=scales,
+                    biases=biases,
                     transpose=True,
                     group_size=handle.group_size,
                     bits=handle.bits,
