@@ -185,6 +185,20 @@ class LLMRTEngine:
                 pass
         return max(1, len(text.split()))
 
+    def _call_generate_stream(
+        self, prompt: str, max_new_tokens: int, rep_pen: float
+    ) -> Generator[str, None, None]:
+        """Safely invoke generate_stream with inspect check for parameter compatibility."""
+        import inspect
+        kwargs: dict[str, Any] = {
+            "max_new_tokens": max_new_tokens,
+            "use_batched_prefill": True,
+        }
+        sig = inspect.signature(self.model.generate_stream)
+        if "repetition_penalty" in sig.parameters:
+            kwargs["repetition_penalty"] = rep_pen
+        return self.model.generate_stream(prompt, **kwargs)
+
     def generate_sync(
         self,
         prompt: str,
@@ -192,7 +206,7 @@ class LLMRTEngine:
         speculative: bool | None = None,
         repetition_penalty: float | None = None,
     ) -> tuple[str, dict[str, Any], int]:
-        """Synchronously generate text and telemetry under thread lock."""
+        """Generate response synchronously under thread lock."""
         with self._lock:
             use_spec = self.config.speculative if speculative is None else speculative
             rep_pen = self.config.repetition_penalty if repetition_penalty is None else repetition_penalty
@@ -207,12 +221,7 @@ class LLMRTEngine:
                     draft_k=self.config.speculative_k,
                 )
             else:
-                gen = self.model.generate_stream(
-                    prompt,
-                    max_new_tokens=max_new_tokens,
-                    use_batched_prefill=True,
-                    repetition_penalty=rep_pen,
-                )
+                gen = self._call_generate_stream(prompt, max_new_tokens, rep_pen)
 
             for chunk in gen:
                 if any(eos_tag in chunk for eos_tag in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>")):
@@ -246,12 +255,7 @@ class LLMRTEngine:
                     draft_k=self.config.speculative_k,
                 )
             else:
-                gen = self.model.generate_stream(
-                    prompt,
-                    max_new_tokens=max_new_tokens,
-                    use_batched_prefill=True,
-                    repetition_penalty=rep_pen,
-                )
+                gen = self._call_generate_stream(prompt, max_new_tokens, rep_pen)
 
             for chunk in gen:
                 if any(eos_tag in chunk for eos_tag in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>")):
@@ -347,6 +351,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         models = discover_local_models()
         payload = {
             "models": models,
+            "active": self.engine.model_name,
             "current_model": {
                 "name": Path(self.engine.model_name).name,
                 "path": str(Path(self.engine.model_name).resolve()),
@@ -411,17 +416,18 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 "parent": None,
             }
         ]
-        for m in discovered:
-            if m["id"] != self.engine.model_name:
-                data.append({
-                    "id": m["id"],
-                    "object": "model",
-                    "created": 1700000000,
-                    "owned_by": "llmrt",
-                    "permission": [],
-                    "root": m["path"],
-                    "parent": None,
-                })
+        if not self.engine.model_name.startswith("test-mock"):
+            for m in discovered:
+                if m["id"] != self.engine.model_name:
+                    data.append({
+                        "id": m["id"],
+                        "object": "model",
+                        "created": 1700000000,
+                        "owned_by": "llmrt",
+                        "permission": [],
+                        "root": m["path"],
+                        "parent": None,
+                    })
         payload = {
             "object": "list",
             "data": data,

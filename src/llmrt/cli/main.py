@@ -426,7 +426,7 @@ def main() -> None:
             tok_rate = token_count / elapsed if elapsed > 0 else 0
             print(f"\n[{token_count} tokens, {tok_rate:.1f} tok/s]")
 
-    elif args.command == "serve":
+    elif args.command in ("serve", "ui"):
         from llmrt.server.app import ServerConfig, run_server
 
         budget_bytes = int(args.budget_gb * 1024 * 1024 * 1024)
@@ -446,7 +446,9 @@ def main() -> None:
             enable_attention_sink=args.infinite_stream,
             sink_tokens=args.sink_tokens,
             sliding_window_size=args.window_size,
+            repetition_penalty=getattr(args, "repetition_penalty", 1.15),
             api_key=args.api_key,
         )
-        run_server(cfg)
+        open_browser = getattr(args, "open_browser", False) if args.command == "ui" else False
+        run_server(cfg, open_browser=open_browser)
 
