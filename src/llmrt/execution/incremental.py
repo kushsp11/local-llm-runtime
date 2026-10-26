@@ -238,8 +238,11 @@ class IncrementalDecoder:
 
                     from llmrt.models.quantization import QuantizedWeight
                     if g_qw is not None:
+                        w_slice = gw_h[e_idx]
+                        if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
+                            w_slice = w_slice.view(mx.uint32)
                         e_gw = QuantizedWeight(
-                            weight=gw_h[e_idx],
+                            weight=w_slice,
                             scales=g_qw.scales[e_idx],
                             biases=g_qw.biases[e_idx],
                             group_size=g_qw.group_size,
@@ -249,8 +252,11 @@ class IncrementalDecoder:
                         e_gw = gw_h[e_idx]
 
                     if u_qw is not None:
+                        w_slice = uw_h[e_idx]
+                        if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
+                            w_slice = w_slice.view(mx.uint32)
                         e_uw = QuantizedWeight(
-                            weight=uw_h[e_idx],
+                            weight=w_slice,
                             scales=u_qw.scales[e_idx],
                             biases=u_qw.biases[e_idx],
                             group_size=u_qw.group_size,
@@ -260,8 +266,11 @@ class IncrementalDecoder:
                         e_uw = uw_h[e_idx]
 
                     if d_qw is not None:
+                        w_slice = dw_h[e_idx]
+                        if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
+                            w_slice = w_slice.view(mx.uint32)
                         e_dw = QuantizedWeight(
-                            weight=dw_h[e_idx],
+                            weight=w_slice,
                             scales=d_qw.scales[e_idx],
                             biases=d_qw.biases[e_idx],
                             group_size=d_qw.group_size,
@@ -343,12 +352,18 @@ class IncrementalDecoder:
                     b_raw = self.memory_manager.get(b_meta)
                     b_arr = TensorMaterializer.to_mlx_array(b_meta, b_raw)
                     from llmrt.models.quantization import QuantizedWeight
+                    w_handle = buf.device_handle
+                    if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
+                        w_handle = w_handle.view(mx.uint32)
+                    in_feat = s_arr.shape[-1] * 64
+                    packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
+                    q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
                     qw = QuantizedWeight(
-                        weight=buf.device_handle,
+                        weight=w_handle,
                         scales=s_arr,
                         biases=b_arr,
                         group_size=64,
-                        bits=4 if "32" in meta.dtype else 8,
+                        bits=q_bits,
                         shape=meta.shape,
                         nbytes=buf.size_bytes + s_meta.nbytes + b_meta.nbytes,
                     )

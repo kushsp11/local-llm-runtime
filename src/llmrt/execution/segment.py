@@ -88,9 +88,12 @@ def _transformer_layer_segment_core(
     # Helper for projection (supports FP16/BF16/FP32 dense mx.array and QuantizedWeight)
     def _proj(inp: Any, w: Any) -> Any:
         if hasattr(w, "scales"):
+            w_arr = w.weight
+            if hasattr(w_arr, "dtype") and w_arr.dtype == mx.uint8:
+                w_arr = w_arr.view(mx.uint32)
             return mx.quantized_matmul(
                 inp,
-                w.weight,
+                w_arr,
                 scales=w.scales,
                 biases=w.biases,
                 transpose=True,

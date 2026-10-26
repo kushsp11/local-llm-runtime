@@ -100,7 +100,9 @@ class LLMRTEngine:
                 gc.collect()
                 try:
                     import mlx.core as mx
-                    if hasattr(mx, "metal"):
+                    if hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                    elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
                         mx.metal.clear_cache()
                 except Exception:
                     pass
@@ -114,7 +116,9 @@ class LLMRTEngine:
             gc.collect()
             try:
                 import mlx.core as mx
-                if hasattr(mx, "metal"):
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+                elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
                     mx.metal.clear_cache()
             except Exception:
                 pass

@@ -236,9 +236,12 @@ class AppleSiliconDeviceBackend:
                     qw = weight_buf.device_handle
 
                 if qw is not None:
+                    w = qw.weight
+                    if hasattr(w, "dtype") and w.dtype == mx.uint8:
+                        w = w.view(mx.uint32)
                     out = mx.quantized_matmul(
                         x,
-                        qw.weight,
+                        w,
                         scales=qw.scales,
                         biases=qw.biases,
                         transpose=True,
@@ -415,9 +418,12 @@ class AppleSiliconDeviceBackend:
                     qw = w_buf.device_handle
 
                 if qw is not None:
+                    w = qw.weight
+                    if hasattr(w, "dtype") and w.dtype == mx.uint8:
+                        w = w.view(mx.uint32)
                     out = mx.quantized_matmul(
                         x,
-                        qw.weight,
+                        w,
                         scales=qw.scales,
                         biases=qw.biases,
                         transpose=True,

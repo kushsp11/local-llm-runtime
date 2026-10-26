@@ -214,12 +214,18 @@ class CausalLM:
                     b_raw = self.memory_manager.get(b_meta)
                     b_arr = TensorMaterializer.to_mlx_array(b_meta, b_raw)
                     from llmrt.models.quantization import QuantizedWeight
+                    w_handle = buf.device_handle
+                    if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
+                        w_handle = w_handle.view(mx.uint32)
+                    in_feat = s_arr.shape[-1] * 64
+                    packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
+                    q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
                     qw = QuantizedWeight(
-                        weight=buf.device_handle,
+                        weight=w_handle,
                         scales=s_arr,
                         biases=b_arr,
                         group_size=64,
-                        bits=4 if "32" in meta.dtype else 8,
+                        bits=q_bits,
                         shape=meta.shape,
                         nbytes=buf.size_bytes + s_meta.nbytes + b_meta.nbytes,
                     )
