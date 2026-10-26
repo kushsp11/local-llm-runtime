@@ -36,19 +36,44 @@ def get_web_ui_html() -> str:
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
+
+    /* Custom Smooth Scrollbars */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.16);
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(255, 255, 255, 0.3);
+    }
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+    }
+
+    html, body {
+      height: 100%;
+      overflow: hidden;
       font-family: var(--font-sans);
       background: radial-gradient(circle at 15% 15%, #131b2e 0%, var(--bg) 100%);
       color: var(--text);
-      min-height: 100vh;
+    }
+
+    body {
       display: flex;
       flex-direction: column;
-      overflow: hidden;
     }
 
     /* Header */
     header {
       height: 60px;
+      flex-shrink: 0;
       border-bottom: 1px solid var(--card-border);
       background: rgba(9, 13, 22, 0.85);
       backdrop-filter: blur(12px);
@@ -230,7 +255,8 @@ def get_web_ui_html() -> str:
     .app-body {
       display: flex;
       flex: 1;
-      height: calc(100vh - 60px);
+      height: calc(100% - 60px);
+      min-height: 0;
       overflow: hidden;
     }
 
@@ -239,13 +265,25 @@ def get_web_ui_html() -> str:
       width: 390px;
       min-width: 360px;
       border-right: 1px solid var(--card-border);
-      background: rgba(15, 21, 37, 0.6);
+      background: rgba(15, 21, 37, 0.7);
       backdrop-filter: blur(12px);
       display: flex;
       flex-direction: column;
+      height: 100%;
+      min-height: 0;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .sidebar-scrollable {
+      flex: 1;
       overflow-y: auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
       padding: 20px;
-      gap: 18px;
+      overscroll-behavior: contain;
     }
 
     .sidebar-section-title {
@@ -326,6 +364,17 @@ def get_web_ui_html() -> str:
       box-shadow: 0 0 8px rgba(99, 102, 241, 0.6);
     }
 
+    #models-list {
+      max-height: 240px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 8px;
+      padding-right: 4px;
+    }
+
     .model-card {
       padding: 10px 12px;
       background: rgba(0, 0, 0, 0.25);
@@ -385,13 +434,18 @@ def get_web_ui_html() -> str:
       font-weight: 600;
     }
 
+    /* Pinned Action Bar at Bottom of Sidebar */
     .sidebar-actions-panel {
-      margin-top: auto;
-      padding-top: 14px;
+      flex-shrink: 0;
+      padding: 16px 20px;
       border-top: 1px solid var(--card-border);
+      background: rgba(10, 15, 28, 0.95);
+      backdrop-filter: blur(12px);
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
+      box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.35);
+      z-index: 10;
     }
 
     .memory-status-text {
@@ -407,7 +461,10 @@ def get_web_ui_html() -> str:
       display: flex;
       flex-direction: column;
       height: 100%;
+      min-height: 0;
+      min-width: 0;
       position: relative;
+      overflow: hidden;
     }
 
     .chat-messages {
@@ -417,6 +474,8 @@ def get_web_ui_html() -> str:
       display: flex;
       flex-direction: column;
       gap: 20px;
+      min-height: 0;
+      overscroll-behavior: contain;
     }
 
     .message {
@@ -515,8 +574,9 @@ def get_web_ui_html() -> str:
 
     /* Input Footer */
     .chat-input-bar {
+      flex-shrink: 0;
       padding: 16px 32px 24px;
-      background: rgba(9, 13, 22, 0.8);
+      background: rgba(9, 13, 22, 0.85);
       backdrop-filter: blur(12px);
       border-top: 1px solid var(--card-border);
     }
@@ -648,66 +708,68 @@ def get_web_ui_html() -> str:
 
     <!-- Configuration Drawer -->
     <aside>
-      <!-- Section 1: Choose Model -->
-      <div>
-        <div class="sidebar-section-title">
-          <span>1. Choose Local Model</span>
-          <span style="font-size: 0.72rem; cursor: pointer; color: var(--accent); text-transform: none; font-weight: 500;" onclick="loadDiscoveredModels()">↻ Rescan</span>
+      <div class="sidebar-scrollable">
+        <!-- Section 1: Choose Model -->
+        <div>
+          <div class="sidebar-section-title">
+            <span>1. Choose Local Model</span>
+            <span style="font-size: 0.72rem; cursor: pointer; color: var(--accent); text-transform: none; font-weight: 500;" onclick="loadDiscoveredModels()">↻ Rescan</span>
+          </div>
+          <div id="models-list">
+            <div style="font-size: 0.8rem; color: var(--text-muted);">Scanning local storage...</div>
+          </div>
         </div>
-        <div id="models-list" style="display: flex; flex-direction: column; gap: 8px; margin-top: 8px;">
-          <div style="font-size: 0.8rem; color: var(--text-muted);">Scanning local storage...</div>
+
+        <!-- Section 2: Memory & Generation Controls (Simplified Terms) -->
+        <div style="display: flex; flex-direction: column; gap: 10px;">
+          <div class="sidebar-section-title">2. Memory & Speed Settings</div>
+
+          <!-- Unified Memory Limit -->
+          <div class="control-group">
+            <div class="control-label">
+              <span>RAM Limit (Unified Memory)</span>
+              <span class="control-val" id="budget-gb-val">2.00 GB</span>
+            </div>
+            <div class="control-help">Caps RAM usage so your Mac stays fast and never runs out of memory.</div>
+            <input type="range" id="budget-gb" min="0.5" max="16.0" step="0.25" value="2.00" oninput="updateBudgetVal(this.value)">
+          </div>
+
+          <!-- Chat History Context Memory -->
+          <div class="control-group">
+            <div class="control-label">
+              <span>Chat History Memory</span>
+              <span class="control-val" id="kv-budget-val">4.0 MB</span>
+            </div>
+            <div class="control-help">Memory allocated for remembering long conversation context.</div>
+            <input type="range" id="kv-budget-mb" min="1.0" max="64.0" step="1.0" value="4.0" oninput="updateKvVal(this.value)">
+          </div>
+
+          <!-- Word Variety -->
+          <div class="control-group">
+            <div class="control-label">
+              <span>Word Variety (Anti-Repetition)</span>
+              <span class="control-val" id="rep-penalty-val">1.15</span>
+            </div>
+            <div class="control-help">Prevents the model from repeating words or phrases (1.15 recommended).</div>
+            <input type="range" id="rep-penalty" min="1.0" max="1.4" step="0.05" value="1.15" oninput="updateRepVal(this.value)">
+          </div>
+
+          <!-- Performance Profile -->
+          <div class="control-group">
+            <div class="control-label">
+              <span>Performance Profile</span>
+            </div>
+            <div class="control-help">Weight loading strategy for Apple Silicon GPU:</div>
+            <select id="execution-mode">
+              <option value="adaptive" selected>Adaptive (Fast & Balanced — Recommended)</option>
+              <option value="pipelined">Pipelined (Double-Buffered GPU Streaming)</option>
+              <option value="segmented">Segmented (Strict Low-RAM Budget)</option>
+            </select>
+          </div>
         </div>
       </div>
 
-      <!-- Section 2: Memory & Generation Controls (Simplified Terms) -->
-      <div style="display: flex; flex-direction: column; gap: 10px; margin-top: 6px;">
-        <div class="sidebar-section-title">2. Memory & Speed Settings</div>
-
-        <!-- Unified Memory Limit -->
-        <div class="control-group">
-          <div class="control-label">
-            <span>RAM Limit (Unified Memory)</span>
-            <span class="control-val" id="budget-gb-val">2.00 GB</span>
-          </div>
-          <div class="control-help">Caps RAM usage so your Mac stays fast and never runs out of memory.</div>
-          <input type="range" id="budget-gb" min="0.5" max="16.0" step="0.25" value="2.00" oninput="updateBudgetVal(this.value)">
-        </div>
-
-        <!-- Chat History Context Memory -->
-        <div class="control-group">
-          <div class="control-label">
-            <span>Chat History Memory</span>
-            <span class="control-val" id="kv-budget-val">4.0 MB</span>
-          </div>
-          <div class="control-help">Memory allocated for remembering long conversation context.</div>
-          <input type="range" id="kv-budget-mb" min="1.0" max="64.0" step="1.0" value="4.0" oninput="updateKvVal(this.value)">
-        </div>
-
-        <!-- Word Variety -->
-        <div class="control-group">
-          <div class="control-label">
-            <span>Word Variety (Anti-Repetition)</span>
-            <span class="control-val" id="rep-penalty-val">1.15</span>
-          </div>
-          <div class="control-help">Prevents the model from repeating words or phrases (1.15 recommended).</div>
-          <input type="range" id="rep-penalty" min="1.0" max="1.4" step="0.05" value="1.15" oninput="updateRepVal(this.value)">
-        </div>
-
-        <!-- Performance Profile -->
-        <div class="control-group">
-          <div class="control-label">
-            <span>Performance Profile</span>
-          </div>
-          <div class="control-help">Weight loading strategy for Apple Silicon GPU:</div>
-          <select id="execution-mode">
-            <option value="adaptive" selected>Adaptive (Fast & Balanced — Recommended)</option>
-            <option value="pipelined">Pipelined (Double-Buffered GPU Streaming)</option>
-            <option value="segmented">Segmented (Strict Low-RAM Budget)</option>
-          </select>
-        </div>
-      </div>
-
-      <!-- Load / Unload Model Action Buttons -->
+      <!-- Pinned Action Bar at Bottom of Sidebar -->
       <div class="sidebar-actions-panel">
         <button id="load-btn" class="btn-load" onclick="loadModel()">
           ⚡ Load Model
@@ -729,7 +791,7 @@ def get_web_ui_html() -> str:
             <strong>Welcome to local-llm-runtime.</strong><br><br>
             To keep your Mac fast and save memory, no models run in the background automatically.<br><br>
             <strong>To begin:</strong><br>
-            1. Select a model from the sidebar on the left.<br>
+            1. Select a model from the list on the left.<br>
             2. Adjust your <strong>RAM Limit</strong> if needed.<br>
             3. Click <strong style="color: #34d399;">⚡ Load Model</strong> to load it into memory and chat!
           </div>
@@ -826,6 +888,7 @@ for chunk in stream:
     let activeLoadedPath = "";
     let isModelLoaded = false;
     let isGenerating = false;
+    let shouldAutoScroll = true;
 
     // Sliders
     function updateBudgetVal(val) {
@@ -1061,6 +1124,7 @@ for chunk in stream:
           </div>
         </div>
       `;
+      scrollToBottom(true);
     }
 
     function appendNotice(role, htmlContent) {
@@ -1074,8 +1138,25 @@ for chunk in stream:
 
       msgDiv.appendChild(bubbleDiv);
       messagesEl.appendChild(msgDiv);
-      scrollToBottom();
+      scrollToBottom(true);
       return bubbleDiv;
+    }
+
+    // Setup scroll tracking so auto-scroll doesn't fight the user
+    function setupScrollTracking() {
+      const el = document.getElementById('chat-messages');
+      el.addEventListener('scroll', () => {
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        shouldAutoScroll = distFromBottom < 80;
+      });
+    }
+
+    function scrollToBottom(force = false) {
+      const el = document.getElementById('chat-messages');
+      if (!el) return;
+      if (force || shouldAutoScroll) {
+        el.scrollTop = el.scrollHeight;
+      }
     }
 
     // Send chat message
@@ -1084,7 +1165,7 @@ for chunk in stream:
 
       // Guard: Make sure a model is loaded before sending!
       if (!isModelLoaded) {
-        appendNotice('assistant', '⚠️ <strong>No model is loaded in memory.</strong><br>Please select a model from the sidebar and click <strong style="color: #34d399;">⚡ Load Model</strong> first.');
+        appendNotice('assistant', '⚠️ <strong>No model is loaded in memory.</strong><br>Please select a model from the list and click <strong style="color: #34d399;">⚡ Load Model</strong> first.');
         return;
       }
 
@@ -1102,10 +1183,23 @@ for chunk in stream:
       // Create assistant container
       const assistantBubble = appendMessage('assistant', '');
       isGenerating = true;
+      shouldAutoScroll = true;
       document.getElementById('send-btn').innerText = '...';
 
       let accumulated = '';
+      let renderScheduled = false;
       const t0 = performance.now();
+
+      function scheduleUpdate() {
+        if (!renderScheduled) {
+          renderScheduled = true;
+          requestAnimationFrame(() => {
+            assistantBubble.innerHTML = formatMarkdown(accumulated);
+            scrollToBottom();
+            renderScheduled = false;
+          });
+        }
+      }
 
       try {
         const res = await fetch('/v1/chat/completions', {
@@ -1146,12 +1240,15 @@ for chunk in stream:
                 const parsed = JSON.parse(dataStr);
                 const delta = parsed.choices?.[0]?.delta?.content || '';
                 accumulated += delta;
-                assistantBubble.innerHTML = formatMarkdown(accumulated);
-                scrollToBottom();
+                scheduleUpdate();
               } catch (err) {}
             }
           }
         }
+
+        // Final atomic render on completion
+        assistantBubble.innerHTML = formatMarkdown(accumulated);
+        scrollToBottom(true);
 
         const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
         chatHistory.push({ role: 'assistant', content: accumulated });
@@ -1167,7 +1264,7 @@ for chunk in stream:
       } finally {
         isGenerating = false;
         document.getElementById('send-btn').innerText = 'Send';
-        scrollToBottom();
+        scrollToBottom(true);
       }
     }
 
@@ -1182,13 +1279,8 @@ for chunk in stream:
 
       msgDiv.appendChild(bubbleDiv);
       messagesEl.appendChild(msgDiv);
-      scrollToBottom();
+      scrollToBottom(true);
       return bubbleDiv;
-    }
-
-    function scrollToBottom() {
-      const el = document.getElementById('chat-messages');
-      el.scrollTop = el.scrollHeight;
     }
 
     // Markdown Formatter (Headers, bold, code blocks, lists)
@@ -1218,6 +1310,7 @@ for chunk in stream:
 
     // Init on load
     window.addEventListener('DOMContentLoaded', () => {
+      setupScrollTracking();
       loadDiscoveredModels();
     });
   </script>
