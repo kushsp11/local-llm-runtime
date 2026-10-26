@@ -145,6 +145,10 @@ class LLMRTEngine:
 
     def format_chat_prompt(self, messages: list[dict[str, str]]) -> str:
         """Format OpenAI chat messages into appropriate model prompt text."""
+        formatted_messages = list(messages)
+        if not any(m.get("role") == "system" for m in formatted_messages):
+            formatted_messages.insert(0, {"role": "system", "content": "You are a helpful assistant."})
+
         # Check if tokenizer has apply_chat_template
         if hasattr(self.model, "tokenizer") and self.model.tokenizer:
             raw_tok = getattr(self.model.tokenizer, "_tokenizer", None)
@@ -153,23 +157,23 @@ class LLMRTEngine:
                 from transformers import AutoTokenizer
                 tok = AutoTokenizer.from_pretrained(self.model_name)
                 if getattr(tok, "chat_template", None) is not None:
-                    return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                    return tok.apply_chat_template(formatted_messages, tokenize=False, add_generation_prompt=True)
             except Exception:
                 pass
 
         # Llama-3 format
         if "llama" in self.model_name.lower():
             prompt = "<|begin_of_text|>"
-            for m in messages:
+            for m in formatted_messages:
                 role = m.get("role", "user")
                 content = m.get("content", "")
                 prompt += f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"
             prompt += "<|start_header_id|>assistant<|end_header_id|>\n\n"
             return prompt
 
-        # Standard ChatML fallback
+        # Standard ChatML fallback (Qwen / Yi / etc.)
         prompt = ""
-        for m in messages:
+        for m in formatted_messages:
             role = m.get("role", "user")
             content = m.get("content", "")
             prompt += f"<|im_start|>{role}\n{content}<|im_end|>\n"
@@ -192,7 +196,7 @@ class LLMRTEngine:
         import inspect
         kwargs: dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
-            "use_batched_prefill": True,
+            "use_batched_prefill": False,
         }
         sig = inspect.signature(self.model.generate_stream)
         if "repetition_penalty" in sig.parameters:

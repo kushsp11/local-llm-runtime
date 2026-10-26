@@ -412,7 +412,7 @@ def main() -> None:
                 gen_stream = model.generate_stream(
                     prompt,
                     max_new_tokens=args.max_tokens,
-                    use_batched_prefill=True,
+                    use_batched_prefill=False,
                     repetition_penalty=args.repetition_penalty,
                 )
 
