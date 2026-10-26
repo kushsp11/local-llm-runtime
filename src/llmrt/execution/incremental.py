@@ -198,7 +198,14 @@ class IncrementalDecoder:
         from llmrt.execution.moe_scheduler import MoEExpertCache
 
         self._moe_schema, self._moe_params = MoETensorMapper.detect_schema(manifest)
-        self.is_moe = (self._moe_schema != MoESchema.DENSE)
+        pfx_layer = f"model.layers.{self.layer_idx}."
+        lpfx_layer = f"language_model.model.layers.{self.layer_idx}."
+        layer_has_moe = any(
+            (k.startswith(pfx_layer) or k.startswith(lpfx_layer))
+            and any(m in k for m in ("switch_mlp", "experts", "block_sparse_moe", "mlp.gate.weight", "mlp.router.weight"))
+            for k in self.tensor_meta
+        )
+        self.is_moe = (self._moe_schema != MoESchema.DENSE) or layer_has_moe
 
         if self.is_moe:
             cfg = manifest.config
@@ -215,10 +222,13 @@ class IncrementalDecoder:
             self.moe_block = SparseMoEBlock(self.moe_config)
 
             def _load_expert_slice(l_idx: int, e_idx: int) -> ExpertSlice:
+                import mlx.core as mx
                 # Check for 3D stacked switch_mlp / experts tensors first
                 gate_3d_cands = [
                     f"model.layers.{l_idx}.mlp.switch_mlp.gate_proj.weight",
                     f"model.layers.{l_idx}.mlp.experts.gate_proj.weight",
+                    f"language_model.model.layers.{l_idx}.mlp.switch_mlp.gate_proj.weight",
+                    f"language_model.model.layers.{l_idx}.mlp.experts.gate_proj.weight",
                 ]
                 gate_3d_name = next((c for c in gate_3d_cands if c in self.tensor_meta), None)
                 if gate_3d_name is not None:
@@ -237,50 +247,65 @@ class IncrementalDecoder:
                     d_qw = getattr(d_buf_3d, "quant_weight", None)
 
                     from llmrt.models.quantization import QuantizedWeight
+                    eval_arrays = []
                     if g_qw is not None:
                         w_slice = gw_h[e_idx]
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
-                            mx.eval(w_slice)
+                        s_slice = g_qw.scales[e_idx]
+                        b_slice = g_qw.biases[e_idx]
+                        eval_arrays.extend([w_slice, s_slice, b_slice])
                         e_gw = QuantizedWeight(
                             weight=w_slice,
-                            scales=g_qw.scales[e_idx],
-                            biases=g_qw.biases[e_idx],
+                            scales=s_slice,
+                            biases=b_slice,
                             group_size=g_qw.group_size,
                             bits=g_qw.bits,
                         )
                     else:
                         e_gw = gw_h[e_idx]
+                        eval_arrays.append(e_gw)
 
                     if u_qw is not None:
                         w_slice = uw_h[e_idx]
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
-                            mx.eval(w_slice)
+                        s_slice = u_qw.scales[e_idx]
+                        b_slice = u_qw.biases[e_idx]
+                        eval_arrays.extend([w_slice, s_slice, b_slice])
                         e_uw = QuantizedWeight(
                             weight=w_slice,
-                            scales=u_qw.scales[e_idx],
-                            biases=u_qw.biases[e_idx],
+                            scales=s_slice,
+                            biases=b_slice,
                             group_size=u_qw.group_size,
                             bits=u_qw.bits,
                         )
                     else:
                         e_uw = uw_h[e_idx]
+                        eval_arrays.append(e_uw)
 
                     if d_qw is not None:
                         w_slice = dw_h[e_idx]
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
-                            mx.eval(w_slice)
+                        s_slice = d_qw.scales[e_idx]
+                        b_slice = d_qw.biases[e_idx]
+                        eval_arrays.extend([w_slice, s_slice, b_slice])
                         e_dw = QuantizedWeight(
                             weight=w_slice,
-                            scales=d_qw.scales[e_idx],
-                            biases=d_qw.biases[e_idx],
+                            scales=s_slice,
+                            biases=b_slice,
                             group_size=d_qw.group_size,
                             bits=d_qw.bits,
                         )
                     else:
                         e_dw = dw_h[e_idx]
+                        eval_arrays.append(e_dw)
+
+                    if eval_arrays:
+                        mx.eval(*eval_arrays)
+                        if hasattr(mx, "synchronize"):
+                            mx.synchronize()
 
                     return ExpertSlice(
                         expert_idx=e_idx,
@@ -318,15 +343,33 @@ class IncrementalDecoder:
     # ------------------------------------------------------------------
 
     def _get_weight_buffer(self, sub_name: str) -> DeviceBuffer:
-        if sub_name.startswith("model.layers."):
+        if sub_name in self.tensor_meta:
+            tensor_name = sub_name
+        elif sub_name.startswith("model.layers.") or sub_name.startswith("language_model."):
             tensor_name = sub_name
         else:
-            tensor_name = f"model.layers.{self.layer_idx}.{sub_name}"
+            candidates = [
+                f"model.layers.{self.layer_idx}.{sub_name}",
+                f"language_model.model.layers.{self.layer_idx}.{sub_name}",
+            ]
+            tensor_name = next((c for c in candidates if c in self.tensor_meta), candidates[0])
+
         meta = self.tensor_meta.get(tensor_name)
         if meta is None and self.memory_manager.packed_registry is not None:
             packed_meta = self.memory_manager.packed_registry.get(tensor_name)
             if packed_meta is not None:
                 meta = packed_meta.to_tensor_metadata()
+
+        if meta is None:
+            # Check alternative prefix fallback candidates
+            for cand in (
+                f"model.layers.{self.layer_idx}.{sub_name}",
+                f"language_model.model.layers.{self.layer_idx}.{sub_name}",
+            ):
+                if cand in self.tensor_meta:
+                    tensor_name = cand
+                    meta = self.tensor_meta.get(tensor_name)
+                    break
 
         if meta is None:
             raise OperatorError(f"Weight tensor '{tensor_name}' not found in manifest")
@@ -358,7 +401,9 @@ class IncrementalDecoder:
                     w_handle = buf.device_handle
                     if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
                         w_handle = w_handle.view(mx.uint32)
-                        mx.eval(w_handle)
+                    mx.eval(w_handle, s_arr, b_arr)
+                    if hasattr(mx, "synchronize"):
+                        mx.synchronize()
                     in_feat = s_arr.shape[-1] * 64
                     packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
                     q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
@@ -716,6 +761,9 @@ class IncrementalDecoder:
                         f"model.layers.{self.layer_idx}.mlp.gate.weight",
                         f"model.layers.{self.layer_idx}.mlp.router.weight",
                         f"model.layers.{self.layer_idx}.block_sparse_moe.gate.weight",
+                        f"language_model.model.layers.{self.layer_idx}.mlp.gate.weight",
+                        f"language_model.model.layers.{self.layer_idx}.mlp.router.weight",
+                        f"language_model.model.layers.{self.layer_idx}.block_sparse_moe.gate.weight",
                     ):
                         if cand in self.tensor_meta:
                             gate_name = cand

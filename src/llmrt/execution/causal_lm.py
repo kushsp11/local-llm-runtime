@@ -243,7 +243,9 @@ class CausalLM:
                     w_handle = buf.device_handle
                     if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
                         w_handle = w_handle.view(mx.uint32)
-                        mx.eval(w_handle)
+                    mx.eval(w_handle, s_arr, b_arr)
+                    if hasattr(mx, "synchronize"):
+                        mx.synchronize()
                     in_feat = s_arr.shape[-1] * 64
                     packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
                     q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)

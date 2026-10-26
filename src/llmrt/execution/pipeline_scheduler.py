@@ -205,32 +205,35 @@ class PipelineScheduler:
             if tensors:
                 filtered_names: dict[str, str] = {}
                 for role, t_name in ws.tensor_names.items():
-                    if t_name in tensor_meta_map or (
+                    resolved = t_name if t_name in tensor_meta_map else (
+                        f"language_model.{t_name}" if f"language_model.{t_name}" in tensor_meta_map else None
+                    )
+                    if resolved or (
                         self.memory_manager.packed_registry is not None
                         and self.memory_manager.packed_registry.has(t_name)
                     ):
-                        filtered_names[role] = t_name
+                        filtered_names[role] = resolved or t_name
 
-                pfx = f"model.layers.{L}"
-                if "qkv" not in filtered_names:
-                    for proj in ("q_proj", "k_proj", "v_proj"):
-                        cand = f"{pfx}.self_attn.{proj}.weight"
-                        if cand in tensor_meta_map:
-                            filtered_names[proj] = cand
-                for gate_cand in (
-                    f"{pfx}.mlp.gate.weight",
-                    f"{pfx}.mlp.router.weight",
-                    f"{pfx}.block_sparse_moe.gate.weight",
-                ):
-                    if gate_cand in tensor_meta_map:
-                        filtered_names["gate"] = gate_cand
-                for norm_cand in (
-                    f"{pfx}.self_attn.q_norm.weight",
-                    f"{pfx}.self_attn.k_norm.weight",
-                ):
-                    if norm_cand in tensor_meta_map:
-                        role = "q_norm" if "q_norm" in norm_cand else "k_norm"
-                        filtered_names[role] = norm_cand
+                for pfx in (f"model.layers.{L}", f"language_model.model.layers.{L}"):
+                    if "qkv" not in filtered_names:
+                        for proj in ("q_proj", "k_proj", "v_proj"):
+                            cand = f"{pfx}.self_attn.{proj}.weight"
+                            if cand in tensor_meta_map:
+                                filtered_names[proj] = cand
+                    for gate_cand in (
+                        f"{pfx}.mlp.gate.weight",
+                        f"{pfx}.mlp.router.weight",
+                        f"{pfx}.block_sparse_moe.gate.weight",
+                    ):
+                        if gate_cand in tensor_meta_map:
+                            filtered_names["gate"] = gate_cand
+                    for norm_cand in (
+                        f"{pfx}.self_attn.q_norm.weight",
+                        f"{pfx}.self_attn.k_norm.weight",
+                    ):
+                        if norm_cand in tensor_meta_map:
+                            role = "q_norm" if "q_norm" in norm_cand else "k_norm"
+                            filtered_names[role] = norm_cand
 
                 if filtered_names:
                     ws.tensor_names = filtered_names
@@ -413,7 +416,9 @@ class PipelineScheduler:
                         w_handle = buf.device_handle
                         if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
                             w_handle = w_handle.view(mx.uint32)
-                            mx.eval(w_handle)
+                        mx.eval(w_handle, s_arr, b_arr)
+                        if hasattr(mx, "synchronize"):
+                            mx.synchronize()
                         in_feat = s_arr.shape[-1] * 64
                         packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
                         q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
@@ -453,11 +458,12 @@ class PipelineScheduler:
                 if hasattr(b, "quant_weight") and b.quant_weight is not None:
                     qw = b.quant_weight
                     eval_list.extend([qw.weight, qw.scales, qw.biases])
-                elif hasattr(b, "device_handle") and isinstance(b.device_handle, mx.array):
+                if hasattr(b, "device_handle") and isinstance(b.device_handle, mx.array):
                     eval_list.append(b.device_handle)
             if eval_list:
                 mx.eval(*eval_list)
-                mx.synchronize()
+                if hasattr(mx, "synchronize"):
+                    mx.synchronize()
 
         return buffers
 

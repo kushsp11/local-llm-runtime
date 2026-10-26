@@ -4,6 +4,6 @@ __pycache__/
 *.pyc
 *.egg-info/
 .DS_Store
-models/
+/models/
 benchmarks/results/
 benchmarks/data/
