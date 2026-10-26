@@ -24,6 +24,9 @@ def get_web_ui_html() -> str:
       --primary-hover: #4f46e5;
       --accent: #06b6d4;
       --success: #10b981;
+      --success-hover: #059669;
+      --danger: #ef4444;
+      --danger-hover: #dc2626;
       --warning: #f59e0b;
       --text: #f8fafc;
       --text-muted: #94a3b8;
@@ -82,23 +85,42 @@ def get_web_ui_html() -> str:
     .status-badge {
       display: flex;
       align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
+      gap: 7px;
+      padding: 4px 12px;
       border-radius: 9999px;
-      background: rgba(16, 185, 129, 0.1);
-      border: 1px solid rgba(16, 185, 129, 0.2);
-      font-size: 0.75rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+      transition: all 0.2s ease;
+    }
+
+    .status-badge.loaded {
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.3);
       color: #34d399;
-      font-weight: 500;
+    }
+
+    .status-badge.unloaded {
+      background: rgba(148, 163, 184, 0.1);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      color: #94a3b8;
     }
 
     .status-dot {
-      width: 7px;
-      height: 7px;
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
+    }
+
+    .status-badge.loaded .status-dot {
       background: #10b981;
       box-shadow: 0 0 8px #10b981;
       animation: pulse 2s infinite;
+    }
+
+    .status-badge.unloaded .status-dot {
+      background: #64748b;
+      box-shadow: none;
+      animation: none;
     }
 
     @keyframes pulse {
@@ -146,9 +168,62 @@ def get_web_ui_html() -> str:
       font-weight: 600;
       box-shadow: 0 2px 10px rgba(99, 102, 241, 0.3);
     }
-    .btn-primary:hover {
+    .btn-primary:hover:not(:disabled) {
       background: linear-gradient(135deg, var(--primary-hover), var(--primary));
       transform: translateY(-1px);
+    }
+    .btn-primary:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-load {
+      background: linear-gradient(135deg, #10b981, #059669);
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      box-shadow: 0 2px 12px rgba(16, 185, 129, 0.35);
+      width: 100%;
+    }
+    .btn-load:hover:not(:disabled) {
+      background: linear-gradient(135deg, #059669, #047857);
+      transform: translateY(-1px);
+    }
+    .btn-load:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-unload {
+      background: rgba(239, 68, 68, 0.12);
+      color: #f87171;
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      padding: 8px 16px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      width: 100%;
+    }
+    .btn-unload:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: rgba(239, 68, 68, 0.5);
+      color: #fca5a5;
+    }
+    .btn-unload:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+      border-color: rgba(255, 255, 255, 0.08);
+      color: var(--text-muted);
     }
 
     /* Main Container */
@@ -161,7 +236,8 @@ def get_web_ui_html() -> str:
 
     /* Sidebar / Settings Drawer */
     aside {
-      width: 380px;
+      width: 390px;
+      min-width: 360px;
       border-right: 1px solid var(--card-border);
       background: rgba(15, 21, 37, 0.6);
       backdrop-filter: blur(12px);
@@ -169,44 +245,61 @@ def get_web_ui_html() -> str:
       flex-direction: column;
       overflow-y: auto;
       padding: 20px;
-      gap: 20px;
+      gap: 18px;
     }
 
     .sidebar-section-title {
-      font-size: 0.75rem;
+      font-size: 0.78rem;
       text-transform: uppercase;
-      letter-spacing: 0.05em;
+      letter-spacing: 0.06em;
       color: var(--accent);
       font-weight: 700;
-      margin-bottom: 8px;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
     }
 
     .control-group {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 4px;
+      padding: 10px 12px;
+      background: rgba(0, 0, 0, 0.2);
+      border: 1px solid var(--card-border);
+      border-radius: 8px;
     }
 
     .control-label {
       font-size: 0.85rem;
-      color: var(--text-muted);
-      display: flex;
-      justify-content: space-between;
-    }
-    .control-val {
       color: var(--text);
       font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .control-val {
+      color: var(--accent);
+      font-weight: 700;
       font-family: var(--font-mono);
+      font-size: 0.85rem;
+    }
+
+    .control-help {
+      font-size: 0.74rem;
+      color: var(--text-muted);
+      line-height: 1.35;
+      margin-bottom: 6px;
     }
 
     select, input[type="text"] {
       width: 100%;
-      background: rgba(0, 0, 0, 0.35);
+      background: rgba(0, 0, 0, 0.4);
       border: 1px solid var(--card-border);
-      border-radius: 8px;
+      border-radius: 6px;
       color: var(--text);
-      padding: 9px 12px;
-      font-size: 0.88rem;
+      padding: 8px 10px;
+      font-size: 0.85rem;
       outline: none;
     }
     select:focus, input[type="text"]:focus {
@@ -218,9 +311,10 @@ def get_web_ui_html() -> str:
       -webkit-appearance: none;
       width: 100%;
       height: 6px;
-      background: rgba(255, 255, 255, 0.1);
+      background: rgba(255, 255, 255, 0.12);
       border-radius: 3px;
       outline: none;
+      margin: 4px 0;
     }
     input[type="range"]::-webkit-slider-thumb {
       -webkit-appearance: none;
@@ -241,17 +335,27 @@ def get_web_ui_html() -> str:
       transition: all 0.15s ease;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 5px;
     }
     .model-card:hover {
       border-color: var(--card-border-hover);
-      background: rgba(99, 102, 241, 0.05);
+      background: rgba(99, 102, 241, 0.06);
     }
     .model-card.active {
       border-color: var(--primary);
-      background: rgba(99, 102, 241, 0.12);
+      background: rgba(99, 102, 241, 0.14);
+    }
+    .model-card.is-resident {
+      border-color: var(--success);
+      background: rgba(16, 185, 129, 0.08);
     }
 
+    .model-card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
     .model-title {
       font-size: 0.88rem;
       font-weight: 600;
@@ -259,10 +363,10 @@ def get_web_ui_html() -> str:
       word-break: break-all;
     }
     .model-meta {
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       color: var(--text-muted);
       display: flex;
-      gap: 8px;
+      gap: 6px;
       flex-wrap: wrap;
     }
     .meta-tag {
@@ -273,6 +377,28 @@ def get_web_ui_html() -> str:
     .meta-tag.moe {
       background: rgba(6, 182, 212, 0.15);
       color: var(--accent);
+      font-weight: 600;
+    }
+    .meta-tag.resident {
+      background: rgba(16, 185, 129, 0.2);
+      color: #34d399;
+      font-weight: 600;
+    }
+
+    .sidebar-actions-panel {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--card-border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .memory-status-text {
+      font-size: 0.76rem;
+      text-align: center;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
     }
 
     /* Main Chat Section */
@@ -326,12 +452,18 @@ def get_web_ui_html() -> str:
       border-bottom-left-radius: 4px;
     }
 
+    .bubble.notice-box {
+      border-left: 3px solid var(--warning);
+      background: rgba(245, 158, 11, 0.08);
+      font-size: 0.9rem;
+    }
+
     .telemetry-bar {
       font-size: 0.75rem;
       color: var(--text-muted);
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       font-family: var(--font-mono);
       padding: 0 4px;
     }
@@ -496,9 +628,9 @@ def get_web_ui_html() -> str:
     <div class="brand">
       <div class="brand-logo">λ</div>
       <span>local-llm-runtime</span>
-      <div class="status-badge">
+      <div id="status-badge" class="status-badge unloaded">
         <div class="status-dot"></div>
-        <span id="active-model-badge">Loading model...</span>
+        <span id="active-model-badge">Checking status...</span>
       </div>
     </div>
 
@@ -516,55 +648,77 @@ def get_web_ui_html() -> str:
 
     <!-- Configuration Drawer -->
     <aside>
+      <!-- Section 1: Choose Model -->
       <div>
-        <div class="sidebar-section-title">Hardware & Memory Budget</div>
-        <div class="control-group" style="margin-top: 10px;">
-          <div class="control-label">
-            <span>Device Budget</span>
-            <span class="control-val" id="budget-gb-val">2.00 GB</span>
-          </div>
-          <input type="range" id="budget-gb" min="0.5" max="16.0" step="0.25" value="2.00" oninput="updateBudgetVal(this.value)">
+        <div class="sidebar-section-title">
+          <span>1. Choose Local Model</span>
+          <span style="font-size: 0.72rem; cursor: pointer; color: var(--accent); text-transform: none; font-weight: 500;" onclick="loadDiscoveredModels()">↻ Rescan</span>
         </div>
-
-        <div class="control-group" style="margin-top: 14px;">
-          <div class="control-label">
-            <span>KV Cache Budget</span>
-            <span class="control-val" id="kv-budget-val">4.0 MB</span>
-          </div>
-          <input type="range" id="kv-budget-mb" min="1.0" max="64.0" step="1.0" value="4.0" oninput="updateKvVal(this.value)">
-        </div>
-
-        <div class="control-group" style="margin-top: 14px;">
-          <div class="control-label">
-            <span>Repetition Penalty</span>
-            <span class="control-val" id="rep-penalty-val">1.15</span>
-          </div>
-          <input type="range" id="rep-penalty" min="1.0" max="1.4" step="0.05" value="1.15" oninput="updateRepVal(this.value)">
-        </div>
-
-        <div class="control-group" style="margin-top: 14px;">
-          <label class="control-label">Execution Mode</label>
-          <select id="execution-mode">
-            <option value="adaptive" selected>adaptive (Double-Buffered Pipelining)</option>
-            <option value="pipelined">pipelined</option>
-            <option value="segmented">segmented</option>
-          </select>
-        </div>
-      </div>
-
-      <div style="margin-top: 10px;">
-        <div class="sidebar-section-title" style="display: flex; justify-content: space-between;">
-          <span>Available Local Models</span>
-          <span style="font-size: 0.7rem; cursor: pointer; color: var(--text-muted);" onclick="loadDiscoveredModels()">↻ Rescan</span>
-        </div>
-        <div id="models-list" style="display: flex; flex-direction: column; gap: 8px; margin-top: 10px;">
+        <div id="models-list" style="display: flex; flex-direction: column; gap: 8px; margin-top: 8px;">
           <div style="font-size: 0.8rem; color: var(--text-muted);">Scanning local storage...</div>
         </div>
       </div>
 
-      <button id="apply-btn" class="btn-primary" style="margin-top: auto;" onclick="applyConfiguration()">
-        Apply & Reload Model
-      </button>
+      <!-- Section 2: Memory & Generation Controls (Simplified Terms) -->
+      <div style="display: flex; flex-direction: column; gap: 10px; margin-top: 6px;">
+        <div class="sidebar-section-title">2. Memory & Speed Settings</div>
+
+        <!-- Unified Memory Limit -->
+        <div class="control-group">
+          <div class="control-label">
+            <span>RAM Limit (Unified Memory)</span>
+            <span class="control-val" id="budget-gb-val">2.00 GB</span>
+          </div>
+          <div class="control-help">Caps RAM usage so your Mac stays fast and never runs out of memory.</div>
+          <input type="range" id="budget-gb" min="0.5" max="16.0" step="0.25" value="2.00" oninput="updateBudgetVal(this.value)">
+        </div>
+
+        <!-- Chat History Context Memory -->
+        <div class="control-group">
+          <div class="control-label">
+            <span>Chat History Memory</span>
+            <span class="control-val" id="kv-budget-val">4.0 MB</span>
+          </div>
+          <div class="control-help">Memory allocated for remembering long conversation context.</div>
+          <input type="range" id="kv-budget-mb" min="1.0" max="64.0" step="1.0" value="4.0" oninput="updateKvVal(this.value)">
+        </div>
+
+        <!-- Word Variety -->
+        <div class="control-group">
+          <div class="control-label">
+            <span>Word Variety (Anti-Repetition)</span>
+            <span class="control-val" id="rep-penalty-val">1.15</span>
+          </div>
+          <div class="control-help">Prevents the model from repeating words or phrases (1.15 recommended).</div>
+          <input type="range" id="rep-penalty" min="1.0" max="1.4" step="0.05" value="1.15" oninput="updateRepVal(this.value)">
+        </div>
+
+        <!-- Performance Profile -->
+        <div class="control-group">
+          <div class="control-label">
+            <span>Performance Profile</span>
+          </div>
+          <div class="control-help">Weight loading strategy for Apple Silicon GPU:</div>
+          <select id="execution-mode">
+            <option value="adaptive" selected>Adaptive (Fast & Balanced — Recommended)</option>
+            <option value="pipelined">Pipelined (Double-Buffered GPU Streaming)</option>
+            <option value="segmented">Segmented (Strict Low-RAM Budget)</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Load / Unload Model Action Buttons -->
+      <div class="sidebar-actions-panel">
+        <button id="load-btn" class="btn-load" onclick="loadModel()">
+          ⚡ Load Model
+        </button>
+        <button id="unload-btn" class="btn-unload" onclick="unloadModel()" disabled>
+          ⏹ Unload Model (Free RAM)
+        </button>
+        <div id="memory-status-text" class="memory-status-text">
+          ⚪ Idle — 0 MB RAM in use
+        </div>
+      </div>
     </aside>
 
     <!-- Chat View -->
@@ -572,8 +726,12 @@ def get_web_ui_html() -> str:
       <div class="chat-messages" id="chat-messages">
         <div class="message assistant">
           <div class="bubble">
-            <strong>Welcome to local-llm-runtime.</strong><br>
-            Your Apple Silicon Unified Memory runtime is active. You can chat here directly, switch models in the sidebar, or connect <strong>Claude Code</strong>, <strong>Codex</strong>, or the <strong>ChatGPT app</strong> via the OpenAI/Anthropic-compatible server.
+            <strong>Welcome to local-llm-runtime.</strong><br><br>
+            To keep your Mac fast and save memory, no models run in the background automatically.<br><br>
+            <strong>To begin:</strong><br>
+            1. Select a model from the sidebar on the left.<br>
+            2. Adjust your <strong>RAM Limit</strong> if needed.<br>
+            3. Click <strong style="color: #34d399;">⚡ Load Model</strong> to load it into memory and chat!
           </div>
         </div>
       </div>
@@ -611,7 +769,7 @@ def get_web_ui_html() -> str:
 
       <!-- Claude Code Tab -->
       <div id="tab-claude" class="tab-content active">
-        <p>Use your local memory-budgeted models with Anthropic's <strong>Claude Code</strong> CLI natively:</p>
+        <p>Ensure you have clicked <strong>⚡ Load Model</strong> first, then use your local memory-budgeted model with Anthropic's <strong>Claude Code</strong> CLI:</p>
         <pre><code>export ANTHROPIC_BASE_URL="http://localhost:8000"
 export ANTHROPIC_API_KEY="llmrt"
 claude</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
@@ -665,6 +823,8 @@ for chunk in stream:
     let chatHistory = [];
     let discoveredModels = [];
     let selectedModelPath = "";
+    let activeLoadedPath = "";
+    let isModelLoaded = false;
     let isGenerating = false;
 
     // Sliders
@@ -698,40 +858,86 @@ for chunk in stream:
       setTimeout(() => btn.innerText = 'Copy', 1500);
     }
 
+    // Update UI status badges and buttons
+    function updateLoadedState(loaded, modelName, budgetGb) {
+      isModelLoaded = loaded;
+      const badge = document.getElementById('status-badge');
+      const badgeText = document.getElementById('active-model-badge');
+      const loadBtn = document.getElementById('load-btn');
+      const unloadBtn = document.getElementById('unload-btn');
+      const memText = document.getElementById('memory-status-text');
+
+      if (loaded) {
+        badge.className = 'status-badge loaded';
+        badgeText.innerText = 'Ready: ' + (modelName || 'Loaded');
+        loadBtn.innerHTML = '⚡ Reload Model';
+        unloadBtn.disabled = false;
+        memText.innerText = '🟢 Loaded in RAM (' + (budgetGb ? parseFloat(budgetGb).toFixed(1) + ' GB limit' : 'Active') + ')';
+        document.getElementById('modal-model-name').innerText = modelName || 'default';
+      } else {
+        badge.className = 'status-badge unloaded';
+        badgeText.innerText = 'No Model Loaded (Idle)';
+        loadBtn.innerHTML = '⚡ Load Model';
+        unloadBtn.disabled = true;
+        memText.innerText = '⚪ Idle — 0 MB RAM in use';
+        document.getElementById('modal-model-name').innerText = 'default';
+      }
+    }
+
     // Load available models from /api/models
     async function loadDiscoveredModels() {
       try {
         const res = await fetch('/api/models');
         const data = await res.json();
         discoveredModels = data.models || [];
+        isModelLoaded = !!data.is_loaded;
         const currentModel = data.current_model || {};
 
-        document.getElementById('active-model-badge').innerText = currentModel.name || 'Resident';
-        document.getElementById('modal-model-name').innerText = currentModel.name || 'default';
+        if (isModelLoaded && currentModel.name) {
+          activeLoadedPath = currentModel.path || '';
+          updateLoadedState(true, currentModel.name, currentModel.budget_gb);
+        } else {
+          activeLoadedPath = '';
+          updateLoadedState(false, null, 0);
+        }
 
         const listEl = document.getElementById('models-list');
         listEl.innerHTML = '';
 
+        if (discoveredModels.length === 0) {
+          listEl.innerHTML = '<div style="font-size: 0.8rem; color: var(--text-muted);">No local models found in ~/.lmstudio or ~/.cache.</div>';
+          return;
+        }
+
+        // Set default selection if none
+        if (!selectedModelPath && discoveredModels.length > 0) {
+          selectedModelPath = activeLoadedPath || discoveredModels[0].path;
+        }
+
         discoveredModels.forEach(m => {
           const card = document.createElement('div');
-          card.className = 'model-card' + (m.path === currentModel.path ? ' active' : '');
+          const isSelected = m.path === selectedModelPath;
+          const isResident = isModelLoaded && m.path === activeLoadedPath;
+
+          card.className = 'model-card' + (isSelected ? ' active' : '') + (isResident ? ' is-resident' : '');
           card.onclick = () => selectModel(m.path, card);
 
-          const moeTag = m.is_moe ? '<span class="meta-tag moe">MoE</span>' : '';
+          const moeTag = m.is_moe ? '<span class="meta-tag moe">MoE (Mixture of Experts)</span>' : '';
+          const residentTag = isResident ? '<span class="meta-tag resident">🟢 Active in RAM</span>' : '';
+
           card.innerHTML = `
-            <div class="model-title">${m.name}</div>
+            <div class="model-card-header">
+              <div class="model-title">${m.name}</div>
+            </div>
             <div class="model-meta">
               <span class="meta-tag">${m.size_gb} GB</span>
               <span class="meta-tag">${m.format}</span>
               ${moeTag}
+              ${residentTag}
             </div>
           `;
           listEl.appendChild(card);
         });
-
-        if (currentModel.path) {
-          selectedModelPath = currentModel.path;
-        }
       } catch (e) {
         console.error("Failed to load models:", e);
       }
@@ -743,15 +949,24 @@ for chunk in stream:
       cardEl.classList.add('active');
     }
 
-    // Apply configuration and reload model
-    async function applyConfiguration() {
-      const btn = document.getElementById('apply-btn');
-      btn.innerText = 'Loading Model into Budget...';
-      btn.disabled = true;
+    // Load Model into RAM
+    async function loadModel() {
+      if (!selectedModelPath) {
+        alert("Please select a model from the list first.");
+        return;
+      }
+      const loadBtn = document.getElementById('load-btn');
+      const unloadBtn = document.getElementById('unload-btn');
+      const originalText = loadBtn.innerHTML;
 
+      loadBtn.innerHTML = '⏳ Loading Model into RAM...';
+      loadBtn.disabled = true;
+      unloadBtn.disabled = true;
+
+      const budgetGb = parseFloat(document.getElementById('budget-gb').value);
       const payload = {
         model_path: selectedModelPath,
-        budget_gb: parseFloat(document.getElementById('budget-gb').value),
+        budget_gb: budgetGb,
         kv_budget_mb: parseFloat(document.getElementById('kv-budget-mb').value),
         repetition_penalty: parseFloat(document.getElementById('rep-penalty').value),
         mode: document.getElementById('execution-mode').value
@@ -765,21 +980,61 @@ for chunk in stream:
         });
         const data = await res.json();
         if (data.status === 'ok') {
-          btn.innerText = 'Model Loaded Successfully!';
+          loadBtn.innerHTML = '✅ Model Loaded!';
+          activeLoadedPath = selectedModelPath;
+          updateLoadedState(true, data.model, budgetGb);
+
+          appendNotice('assistant', `✅ <strong>${data.model}</strong> loaded successfully with ${budgetGb.toFixed(1)} GB RAM limit. You can now chat or use external tools!`);
           setTimeout(() => {
-            btn.innerText = 'Apply & Reload Model';
-            btn.disabled = false;
-          }, 1500);
-          loadDiscoveredModels();
+            loadBtn.disabled = false;
+            updateLoadedState(true, data.model, budgetGb);
+            loadDiscoveredModels();
+          }, 1200);
         } else {
-          alert('Error loading model: ' + (data.error || 'Unknown'));
-          btn.innerText = 'Apply & Reload Model';
-          btn.disabled = false;
+          alert('Error loading model: ' + (data.error || 'Unknown error'));
+          loadBtn.innerHTML = originalText;
+          loadBtn.disabled = false;
+          unloadBtn.disabled = !isModelLoaded;
         }
       } catch (e) {
-        alert('Network error: ' + e);
-        btn.innerText = 'Apply & Reload Model';
-        btn.disabled = false;
+        alert('Network error loading model: ' + e);
+        loadBtn.innerHTML = originalText;
+        loadBtn.disabled = false;
+        unloadBtn.disabled = !isModelLoaded;
+      }
+    }
+
+    // Unload Model to completely free RAM
+    async function unloadModel() {
+      if (!isModelLoaded) return;
+      const loadBtn = document.getElementById('load-btn');
+      const unloadBtn = document.getElementById('unload-btn');
+
+      unloadBtn.innerHTML = '⏳ Freeing RAM...';
+      unloadBtn.disabled = true;
+      loadBtn.disabled = true;
+
+      try {
+        const res = await fetch('/api/models/unload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' }
+        });
+        const data = await res.json();
+        if (data.status === 'ok') {
+          activeLoadedPath = '';
+          updateLoadedState(false, null, 0);
+          appendNotice('assistant', '⏹ <strong>Model unloaded.</strong> Unified memory and GPU cache have been completely freed (0 MB RAM).');
+          loadDiscoveredModels();
+        } else {
+          alert('Error unloading model: ' + (data.error || 'Unknown error'));
+          unloadBtn.disabled = false;
+        }
+      } catch (e) {
+        alert('Network error unloading model: ' + e);
+        unloadBtn.disabled = false;
+      } finally {
+        loadBtn.disabled = false;
+        unloadBtn.innerHTML = '⏹ Unload Model (Free RAM)';
       }
     }
 
@@ -808,9 +1063,31 @@ for chunk in stream:
       `;
     }
 
+    function appendNotice(role, htmlContent) {
+      const messagesEl = document.getElementById('chat-messages');
+      const msgDiv = document.createElement('div');
+      msgDiv.className = 'message ' + role;
+
+      const bubbleDiv = document.createElement('div');
+      bubbleDiv.className = 'bubble notice-box';
+      bubbleDiv.innerHTML = htmlContent;
+
+      msgDiv.appendChild(bubbleDiv);
+      messagesEl.appendChild(msgDiv);
+      scrollToBottom();
+      return bubbleDiv;
+    }
+
     // Send chat message
     async function sendMessage() {
       if (isGenerating) return;
+
+      // Guard: Make sure a model is loaded before sending!
+      if (!isModelLoaded) {
+        appendNotice('assistant', '⚠️ <strong>No model is loaded in memory.</strong><br>Please select a model from the sidebar and click <strong style="color: #34d399;">⚡ Load Model</strong> first.');
+        return;
+      }
+
       const input = document.getElementById('chat-input');
       const text = input.value.trim();
       if (!text) return;
@@ -841,6 +1118,15 @@ for chunk in stream:
             repetition_penalty: parseFloat(document.getElementById('rep-penalty').value)
           })
         });
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          assistantBubble.innerHTML = `<span style="color: #f87171;">⚠️ ${errData.error?.message || 'Server error (' + res.status + ')'}</span>`;
+          if (res.status === 400 && errData.error?.message?.includes("No model is currently loaded")) {
+            updateLoadedState(false, null, 0);
+          }
+          return;
+        }
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -873,7 +1159,7 @@ for chunk in stream:
         // Add telemetry pill
         const telemDiv = document.createElement('div');
         telemDiv.className = 'telemetry-bar';
-        telemDiv.innerHTML = `<span class="telemetry-pill">⏱ ${elapsedSec}s</span><span class="telemetry-pill">Model: ${document.getElementById('active-model-badge').innerText}</span>`;
+        telemDiv.innerHTML = `<span class="telemetry-pill">⏱ ${elapsedSec}s</span><span class="telemetry-pill">Model: ${document.getElementById('active-model-badge').innerText.replace('Ready: ', '')}</span>`;
         assistantBubble.parentElement.appendChild(telemDiv);
 
       } catch (err) {

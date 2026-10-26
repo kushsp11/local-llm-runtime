@@ -83,11 +83,17 @@ def test_web_ui_html_rendering():
     assert "llmrt" in html.lower()
     assert "budget-gb" in html
     assert "kv-budget-mb" in html
-    assert "rep-pen" in html
+    assert "rep-penalty" in html
     assert "Claude Code" in html
     assert "Codex" in html
     assert "ChatGPT" in html
     assert "send-btn" in html
+    assert "load-btn" in html
+    assert "unload-btn" in html
+    assert "RAM Limit (Unified Memory)" in html
+    assert "Chat History Memory" in html
+    assert "Word Variety (Anti-Repetition)" in html
+    assert "Performance Profile" in html
 
 
 def test_web_ui_endpoint(app_server):
@@ -223,3 +229,69 @@ def test_model_discovery():
         assert "name" in m
         assert "path" in m
         assert "size_gb" in m
+
+
+def test_api_models_unload_and_load(app_server):
+    """Verify POST /api/models/unload evicts model and guards against inference without loaded model."""
+    base_url, _ = app_server
+    with httpx.Client(base_url=base_url) as client:
+        # 1. Unload the model
+        unload_res = client.post("/api/models/unload")
+        assert unload_res.status_code == 200
+        unload_data = unload_res.json()
+        assert unload_data["status"] == "ok"
+        assert unload_data["is_loaded"] is False
+
+        # 2. Check /api/models confirms is_loaded: False
+        models_res = client.get("/api/models")
+        assert models_res.status_code == 200
+        models_data = models_res.json()
+        assert models_data["is_loaded"] is False
+        assert models_data["active"] is None
+
+        # 3. Chat completion must return 400 when no model is loaded
+        chat_res = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}]}
+        )
+        assert chat_res.status_code == 400
+        assert "No model is currently loaded" in chat_res.json()["error"]["message"]
+
+        # 4. Anthropic /v1/messages must return 400 when no model is loaded
+        anth_res = client.post(
+            "/v1/messages",
+            json={"messages": [{"role": "user", "content": "hi"}]}
+        )
+        assert anth_res.status_code == 400
+        assert "No model is currently loaded" in anth_res.json()["error"]["message"]
+
+
+def test_lazy_load_idle_startup():
+    """Verify server created with lazy_load=True starts with no model running in RAM."""
+    port = get_free_port()
+    cfg = ServerConfig(
+        host="127.0.0.1",
+        port=port,
+        model_path="mock-app-model",
+        lazy_load=True,
+    )
+    engine = LLMRTEngine(cfg)
+    assert engine.model is None  # 0 MB model weights loaded
+    server = create_server(cfg, engine=engine)
+
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    time.sleep(0.1)
+
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        with httpx.Client(base_url=base_url) as client:
+            res = client.get("/api/models")
+            assert res.status_code == 200
+            data = res.json()
+            assert data["is_loaded"] is False
+            assert data["active"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+

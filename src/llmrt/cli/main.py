@@ -207,6 +207,7 @@ def main() -> None:
     ui_cmd.add_argument("--window-size", type=int, default=2048, help="Sliding window size in tokens")
     ui_cmd.add_argument("--repetition-penalty", type=float, default=1.15, help="Repetition penalty factor")
     ui_cmd.add_argument("--api-key", type=str, default=None, help="Optional API key for Bearer auth")
+    ui_cmd.add_argument("--autoload", action="store_true", default=False, help="Auto-load model immediately on launch instead of waiting for UI Load button")
     ui_cmd.add_argument("--no-open", dest="open_browser", action="store_false", default=True, help="Do not open browser automatically")
 
     args = parser.parse_args()
@@ -431,6 +432,7 @@ def main() -> None:
 
         budget_bytes = int(args.budget_gb * 1024 * 1024 * 1024)
         kv_budget_bytes = int(args.kv_budget_mb * 1024 * 1024) if args.kv_budget_mb else None
+        lazy_load = (args.command == "ui" and not getattr(args, "autoload", False))
 
         cfg = ServerConfig(
             host=args.host,
@@ -448,6 +450,7 @@ def main() -> None:
             sliding_window_size=args.window_size,
             repetition_penalty=getattr(args, "repetition_penalty", 1.15),
             api_key=args.api_key,
+            lazy_load=lazy_load,
         )
         open_browser = getattr(args, "open_browser", False) if args.command == "ui" else False
         run_server(cfg, open_browser=open_browser)

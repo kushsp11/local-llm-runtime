@@ -52,6 +52,7 @@ class ServerConfig:
     sink_tokens: int = 4
     sliding_window_size: int | None = 2048
     repetition_penalty: float = 1.15
+    lazy_load: bool = False
 
 
 class LLMRTEngine:
@@ -68,6 +69,9 @@ class LLMRTEngine:
 
         if model is not None:
             self.model = model
+        elif config.lazy_load:
+            self.model = None
+            logger.info("Server initialized in IDLE mode. No model loaded into memory until requested.")
         else:
             logger.info("Loading model for HTTP server: %s", config.model_path)
             self.model = CausalLM.from_pretrained(
@@ -85,6 +89,22 @@ class LLMRTEngine:
                 sink_tokens=config.sink_tokens,
                 sliding_window_size=config.sliding_window_size,
             )
+
+    def unload_model(self) -> None:
+        """Completely evict active model from RAM and purge Apple Silicon Metal GPU cache."""
+        with self._lock:
+            if self.model is not None:
+                logger.info("Unloading model: %s", self.model_name)
+                self.model = None
+                import gc
+                gc.collect()
+                try:
+                    import mlx.core as mx
+                    if hasattr(mx, "metal"):
+                        mx.metal.clear_cache()
+                except Exception:
+                    pass
+                logger.info("Model unloaded. 0 MB VRAM used.")
 
     def switch_model(self, new_config: ServerConfig) -> None:
         """Dynamically switch or reload the model and hardware configuration under thread lock."""
@@ -193,6 +213,8 @@ class LLMRTEngine:
         self, prompt: str, max_new_tokens: int, rep_pen: float
     ) -> Generator[str, None, None]:
         """Safely invoke generate_stream with inspect check for parameter compatibility."""
+        if self.model is None:
+            raise RuntimeError("No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
         import inspect
         kwargs: dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
@@ -212,6 +234,8 @@ class LLMRTEngine:
     ) -> tuple[str, dict[str, Any], int]:
         """Generate response synchronously under thread lock."""
         with self._lock:
+            if self.model is None:
+                raise RuntimeError("No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
             use_spec = self.config.speculative if speculative is None else speculative
             rep_pen = self.config.repetition_penalty if repetition_penalty is None else repetition_penalty
             t0 = time.perf_counter()
@@ -247,6 +271,8 @@ class LLMRTEngine:
     ) -> Generator[str, None, dict[str, Any]]:
         """Yield generated chunks in real-time under thread lock."""
         with self._lock:
+            if self.model is None:
+                raise RuntimeError("No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
             use_spec = self.config.speculative if speculative is None else speculative
             rep_pen = self.config.repetition_penalty if repetition_penalty is None else repetition_penalty
             t0 = time.perf_counter()
@@ -330,6 +356,8 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._handle_anthropic_messages()
         elif parsed_path == "/api/models/load":
             self._handle_api_load_model()
+        elif parsed_path == "/api/models/unload":
+            self._handle_api_unload_model()
         else:
             self._send_json_error(404, f"Unknown endpoint '{self.path}'")
 
@@ -350,25 +378,28 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _handle_api_models(self) -> None:
-        """Return discovered local models and currently active model."""
+        """Return discovered local models and currently active model status."""
         from llmrt.server.model_discovery import discover_local_models
         models = discover_local_models()
+        is_loaded = self.engine.model is not None
         payload = {
             "models": models,
-            "active": self.engine.model_name,
+            "active": self.engine.model_name if is_loaded else None,
+            "is_loaded": is_loaded,
             "current_model": {
-                "name": Path(self.engine.model_name).name,
-                "path": str(Path(self.engine.model_name).resolve()),
+                "name": Path(self.engine.model_name).name if is_loaded else None,
+                "path": str(Path(self.engine.model_name).resolve()) if is_loaded else None,
                 "budget_gb": self.engine.config.device_capacity_bytes / (1024 ** 3),
                 "kv_budget_mb": (self.engine.config.kv_budget_bytes or 0) / (1024 ** 2),
                 "mode": self.engine.config.execution_mode,
                 "repetition_penalty": self.engine.config.repetition_penalty,
+                "is_loaded": is_loaded,
             }
         }
         self._send_json_response(200, payload)
 
     def _handle_api_load_model(self) -> None:
-        """Switch active model and memory budget on the fly."""
+        """Switch or load active model and memory budget on the fly."""
         body = self._read_json_body()
         if not body:
             return
@@ -385,13 +416,32 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             kv_budget_bytes=int(kv_budget_mb * 1024 * 1024),
             execution_mode=mode,
             repetition_penalty=rep_pen,
+            lazy_load=False,
         )
         try:
             self.engine.switch_model(new_config)
-            self._send_json_response(200, {"status": "ok", "model": Path(model_path).name})
+            self._send_json_response(200, {
+                "status": "ok",
+                "message": f"Successfully loaded {Path(model_path).name} ({budget_gb:.1f} GB RAM limit)",
+                "model": Path(model_path).name,
+                "is_loaded": True,
+            })
         except Exception as e:
-            logger.error("Failed to switch model to %s: %s", model_path, e)
-            self._send_json_error(500, f"Failed to switch model: {e}")
+            logger.error("Failed to load model %s: %s", model_path, e)
+            self._send_json_error(500, f"Failed to load model: {e}")
+
+    def _handle_api_unload_model(self) -> None:
+        """Evict model from memory and release all Metal/GPU RAM."""
+        try:
+            self.engine.unload_model()
+            self._send_json_response(200, {
+                "status": "ok",
+                "message": "Model unloaded. GPU & Mac RAM completely freed.",
+                "is_loaded": False,
+            })
+        except Exception as e:
+            logger.error("Failed to unload model: %s", e)
+            self._send_json_error(500, f"Failed to unload model: {e}")
 
     def _handle_health(self) -> None:
         """Return runtime health status and hardware profile."""
@@ -440,6 +490,10 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_chat_completions(self) -> None:
         """Handle /v1/chat/completions."""
+        if self.engine.model is None:
+            self._send_json_error(400, "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+            return
+
         body = self._read_json_body()
         if body is None:
             return
@@ -469,6 +523,10 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_anthropic_messages(self) -> None:
         """Handle Anthropic Messages API (POST /v1/messages) for Claude Code and Anthropic clients."""
+        if self.engine.model is None:
+            self._send_json_error(400, "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+            return
+
         body = self._read_json_body()
         if body is None:
             return
@@ -496,6 +554,10 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_completions(self) -> None:
         """Handle /v1/completions."""
+        if self.engine.model is None:
+            self._send_json_error(400, "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+            return
+
         body = self._read_json_body()
         if body is None:
             return
@@ -959,8 +1021,8 @@ def run_server(config: ServerConfig, open_browser: bool = False) -> None:
     print(f"    POST /v1/chat/completions (OpenAI Chat / Codex / ChatGPT App)")
     print(f"    POST /v1/messages         (Anthropic Messages API for Claude Code)")
     print(f"    GET  /v1/models           (OpenAI Model Catalog)")
-    print(f"    GET  /api/models          (Local Model Discovery)")
-    print(f"  Active Model:  {config.model_path}")
+    active_desc = "None (Idle — select & load model in Web UI)" if config.lazy_load else config.model_path
+    print(f"  Active Model:  {active_desc}")
     print(f"  Memory Budget: {config.device_capacity_bytes / (1024**3):.2f} GB | Mode: {config.execution_mode}{q_info}{spec_info}")
     print("=" * 72)
     print("Press Ctrl+C to shut down gracefully.\n")
