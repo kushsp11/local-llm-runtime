@@ -908,16 +908,37 @@ def create_server(
     if engine is None:
         engine = LLMRTEngine(config=config)
 
+    class ReusableThreadingServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+
     class BoundHandler(OpenAIHTTPRequestHandler):
         pass
 
     BoundHandler.engine = engine
-    return http.server.ThreadingHTTPServer((config.host, config.port), BoundHandler)
+    return ReusableThreadingServer((config.host, config.port), BoundHandler)
 
 
 def run_server(config: ServerConfig, open_browser: bool = False) -> None:
     """Run the OpenAI & Anthropic-compatible HTTP server with Web UI until interrupted."""
-    server = create_server(config)
+    try:
+        server = create_server(config)
+    except OSError as err:
+        if err.errno == 48:  # Address already in use
+            alt_ports = [8080, 8001, 8081, 8888]
+            server = None
+            for p in alt_ports:
+                try:
+                    config.port = p
+                    server = create_server(config)
+                    print(f"ℹ️  Port 8000 was in use by another process. Automatically switched to port {p}.")
+                    break
+                except OSError:
+                    continue
+            if server is None:
+                raise OSError(f"Could not bind to port 8000 or alternatives ({alt_ports}). Specify an open port with --port <port>.") from err
+        else:
+            raise
+
     q_info = f" | Quantization: INT{config.quant_bits}" if config.quantize_weights else ""
     spec_info = f" | Speculative Decoding (K={config.speculative_k})" if config.speculative else ""
 
