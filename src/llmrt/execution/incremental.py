@@ -205,7 +205,17 @@ class IncrementalDecoder:
             and any(m in k for m in ("switch_mlp", "experts", "block_sparse_moe", "mlp.gate.weight", "mlp.router.weight"))
             for k in self.tensor_meta
         )
-        self.is_moe = (self._moe_schema != MoESchema.DENSE) or layer_has_moe
+        layer_has_dense_mlp = any(
+            (k.startswith(pfx_layer) or k.startswith(lpfx_layer))
+            and "mlp.gate_proj.weight" in k
+            for k in self.tensor_meta
+        )
+        if layer_has_moe:
+            self.is_moe = True
+        elif layer_has_dense_mlp:
+            self.is_moe = False
+        else:
+            self.is_moe = (self._moe_schema != MoESchema.DENSE)
 
         if self.is_moe:
             cfg = manifest.config

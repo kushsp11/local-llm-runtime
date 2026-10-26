@@ -155,12 +155,13 @@ class ExpertSlice:
         import mlx.core as mx
 
         def _proj(inp: Any, w: Any) -> Any:
-            handle = w.device_handle if hasattr(w, "device_handle") else w
+            qw = getattr(w, "quant_weight", None)
+            handle = qw or (w.device_handle if hasattr(w, "device_handle") else w)
             if hasattr(handle, "scales"):
                 w_arr = handle.weight
                 if hasattr(w_arr, "dtype") and w_arr.dtype == mx.uint8:
                     w_arr = w_arr.view(mx.uint32)
-                    mx.eval(w_arr)
+                mx.eval(w_arr)
                 return mx.quantized_matmul(
                     inp,
                     w_arr,
