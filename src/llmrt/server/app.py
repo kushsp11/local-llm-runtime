@@ -149,20 +149,10 @@ class LLMRTEngine:
         if not any(m.get("role") == "system" for m in formatted_messages):
             formatted_messages.insert(0, {"role": "system", "content": "You are a helpful assistant."})
 
-        # Check if tokenizer has apply_chat_template
-        if hasattr(self.model, "tokenizer") and self.model.tokenizer:
-            raw_tok = getattr(self.model.tokenizer, "_tokenizer", None)
-            # Try transformers AutoTokenizer chat template if present
-            try:
-                from transformers import AutoTokenizer
-                tok = AutoTokenizer.from_pretrained(self.model_name)
-                if getattr(tok, "chat_template", None) is not None:
-                    return tok.apply_chat_template(formatted_messages, tokenize=False, add_generation_prompt=True)
-            except Exception:
-                pass
+        m_lower = self.model_name.lower()
 
-        # Llama-3 format
-        if "llama" in self.model_name.lower():
+        # 1. Llama-3 format
+        if "llama" in m_lower:
             prompt = "<|begin_of_text|>"
             for m in formatted_messages:
                 role = m.get("role", "user")
@@ -171,7 +161,17 @@ class LLMRTEngine:
             prompt += "<|start_header_id|>assistant<|end_header_id|>\n\n"
             return prompt
 
-        # Standard ChatML fallback (Qwen / Yi / etc.)
+        # 2. Gemma format
+        if "gemma" in m_lower:
+            prompt = ""
+            for m in formatted_messages:
+                role = "model" if m.get("role") == "assistant" else m.get("role", "user")
+                content = m.get("content", "")
+                prompt += f"<start_of_turn>{role}\n{content}<end_of_turn>\n"
+            prompt += "<start_of_turn>model\n"
+            return prompt
+
+        # 3. Standard ChatML format (Qwen, Yi, DeepSeek, etc.)
         prompt = ""
         for m in formatted_messages:
             role = m.get("role", "user")
