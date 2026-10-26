@@ -125,6 +125,7 @@ class AppleSiliconDeviceBackend:
             arr = self._mx.array(host_data)
             # Evaluate array to force device residency / memory realization
             self._mx.eval(arr)
+            self._mx.synchronize()
 
             size = len(host_data)
             self.transfer_count += 1
@@ -239,6 +240,7 @@ class AppleSiliconDeviceBackend:
                     w = qw.weight
                     if hasattr(w, "dtype") and w.dtype == mx.uint8:
                         w = w.view(mx.uint32)
+                        mx.eval(w)
                     out = mx.quantized_matmul(
                         x,
                         w,
@@ -421,6 +423,7 @@ class AppleSiliconDeviceBackend:
                     w = qw.weight
                     if hasattr(w, "dtype") and w.dtype == mx.uint8:
                         w = w.view(mx.uint32)
+                        mx.eval(w)
                     out = mx.quantized_matmul(
                         x,
                         w,

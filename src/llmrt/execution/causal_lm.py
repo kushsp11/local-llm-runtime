@@ -122,13 +122,39 @@ class CausalLM:
         }
 
         # Validate mandatory M6 tensors exist
-        if "model.embed_tokens.weight" not in self.tensor_meta:
+        def _find_candidate(candidates: list[str]) -> str | None:
+            for c in candidates:
+                if c in self.tensor_meta:
+                    return c
+            return None
+
+        self.embed_tokens_name = _find_candidate([
+            "model.embed_tokens.weight",
+            "language_model.model.embed_tokens.weight",
+            "transformer.wte.weight",
+            "embed_tokens.weight",
+        ])
+        if self.embed_tokens_name is None:
             raise OperatorError("Weight tensor 'model.embed_tokens.weight' not found in manifest")
-        if "model.norm.weight" not in self.tensor_meta:
+
+        self.norm_name = _find_candidate([
+            "model.norm.weight",
+            "language_model.model.norm.weight",
+            "transformer.ln_f.weight",
+            "norm.weight",
+        ])
+        if self.norm_name is None:
             raise OperatorError("Weight tensor 'model.norm.weight' not found in manifest")
-        if "lm_head.weight" not in self.tensor_meta:
-            if not self.tie_word_embeddings:
-                raise OperatorError("Weight tensor 'lm_head.weight' not found in manifest")
+
+        self.lm_head_name = _find_candidate([
+            "lm_head.weight",
+            "language_model.lm_head.weight",
+            "model.lm_head.weight",
+        ])
+        if self.lm_head_name is None and not self.tie_word_embeddings:
+            raise OperatorError("Weight tensor 'lm_head.weight' not found in manifest")
+        if self.lm_head_name is None and self.tie_word_embeddings:
+            self.lm_head_name = self.embed_tokens_name
 
         # Underlying backend
         self._backend = (
@@ -217,6 +243,7 @@ class CausalLM:
                     w_handle = buf.device_handle
                     if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
                         w_handle = w_handle.view(mx.uint32)
+                        mx.eval(w_handle)
                     in_feat = s_arr.shape[-1] * 64
                     packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
                     q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
@@ -259,16 +286,19 @@ class CausalLM:
                     f"Token ID {tid} out of vocabulary bounds [0, {self.vocab_size - 1}]"
                 )
 
-        embed_buf = self._get_weight_buffer("model.embed_tokens.weight")
+        embed_buf = self._get_weight_buffer(self.embed_tokens_name)
         backend = self._backend
 
         if hasattr(backend, "_mx") and backend is not None:
             import mlx.core as mx
             emb_w = embed_buf.device_handle  # [vocab_size, hidden_dim]
+            embed_pfx = self.embed_tokens_name[:-7] if self.embed_tokens_name.endswith(".weight") else self.embed_tokens_name
+            scales_key = f"{embed_pfx}.scales"
+            biases_key = f"{embed_pfx}.biases"
             # Check if embedding weights are pre-quantized (e.g. U32 with scales & biases)
-            if emb_w.dtype == mx.uint32 and "model.embed_tokens.scales" in self.tensor_meta:
-                scales_buf = self._get_weight_buffer("model.embed_tokens.scales")
-                biases_buf = self._get_weight_buffer("model.embed_tokens.biases")
+            if emb_w.dtype == mx.uint32 and scales_key in self.tensor_meta:
+                scales_buf = self._get_weight_buffer(scales_key)
+                biases_buf = self._get_weight_buffer(biases_key)
                 emb_s = scales_buf.device_handle
                 emb_b = biases_buf.device_handle
                 if len(ids) == 1:
@@ -297,7 +327,7 @@ class CausalLM:
             )
         else:
             # Fallback path for simulated backend
-            raw = self.memory_manager.get(self.tensor_meta["model.embed_tokens.weight"])
+            raw = self.memory_manager.get(self.tensor_meta[self.embed_tokens_name])
             # Unpack float32 matrix
             floats = struct.unpack(f"{self.vocab_size * self.hidden_dim}f", raw)
             res_floats = []
@@ -325,11 +355,11 @@ class CausalLM:
         """
         backend = self._backend
         # 1. Final RMSNorm
-        norm_buf = self._get_weight_buffer("model.norm.weight")
+        norm_buf = self._get_weight_buffer(self.norm_name)
         normed = self.op_rmsnorm.forward([hidden_buf, norm_buf], backend, eps=self.eps)
 
         # 2. LM Head projection
-        head_buf = self._get_weight_buffer("lm_head.weight")
+        head_buf = self._get_weight_buffer(self.lm_head_name)
         logits = self.op_linear.forward([normed, head_buf], backend)
         return logits
 

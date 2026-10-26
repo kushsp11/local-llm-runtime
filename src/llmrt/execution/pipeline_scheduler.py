@@ -413,6 +413,7 @@ class PipelineScheduler:
                         w_handle = buf.device_handle
                         if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
                             w_handle = w_handle.view(mx.uint32)
+                            mx.eval(w_handle)
                         in_feat = s_arr.shape[-1] * 64
                         packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
                         q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
@@ -444,6 +445,19 @@ class PipelineScheduler:
                             cache._used = max(0, cache._used - old_size + qw.nbytes)
 
             buffers[role] = buf
+
+        if backend is not None and hasattr(backend, "_mx"):
+            import mlx.core as mx
+            eval_list = []
+            for b in buffers.values():
+                if hasattr(b, "quant_weight") and b.quant_weight is not None:
+                    qw = b.quant_weight
+                    eval_list.extend([qw.weight, qw.scales, qw.biases])
+                elif hasattr(b, "device_handle") and isinstance(b.device_handle, mx.array):
+                    eval_list.append(b.device_handle)
+            if eval_list:
+                mx.eval(*eval_list)
+                mx.synchronize()
 
         return buffers
 

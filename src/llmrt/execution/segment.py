@@ -91,6 +91,7 @@ def _transformer_layer_segment_core(
             w_arr = w.weight
             if hasattr(w_arr, "dtype") and w_arr.dtype == mx.uint8:
                 w_arr = w_arr.view(mx.uint32)
+                mx.eval(w_arr)
             return mx.quantized_matmul(
                 inp,
                 w_arr,

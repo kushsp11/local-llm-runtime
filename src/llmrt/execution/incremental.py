@@ -241,6 +241,7 @@ class IncrementalDecoder:
                         w_slice = gw_h[e_idx]
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
+                            mx.eval(w_slice)
                         e_gw = QuantizedWeight(
                             weight=w_slice,
                             scales=g_qw.scales[e_idx],
@@ -255,6 +256,7 @@ class IncrementalDecoder:
                         w_slice = uw_h[e_idx]
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
+                            mx.eval(w_slice)
                         e_uw = QuantizedWeight(
                             weight=w_slice,
                             scales=u_qw.scales[e_idx],
@@ -269,6 +271,7 @@ class IncrementalDecoder:
                         w_slice = dw_h[e_idx]
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
+                            mx.eval(w_slice)
                         e_dw = QuantizedWeight(
                             weight=w_slice,
                             scales=d_qw.scales[e_idx],
@@ -355,6 +358,7 @@ class IncrementalDecoder:
                     w_handle = buf.device_handle
                     if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
                         w_handle = w_handle.view(mx.uint32)
+                        mx.eval(w_handle)
                     in_feat = s_arr.shape[-1] * 64
                     packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
                     q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
