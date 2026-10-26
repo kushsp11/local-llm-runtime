@@ -190,38 +190,40 @@ class PackedWeightRegistry:
             tensors = getattr(manifest, "tensors", [])
             for t in tensors:
                 name = getattr(t, "name", "")
-                if "model.layers." in name and ".self_attn.q_proj.weight" in name:
+                if ".self_attn.q_proj.weight" in name and "layers." in name:
                     parts = name.split(".")
                     try:
-                        idx = int(parts[2])
+                        l_idx = parts.index("layers")
+                        idx = int(parts[l_idx + 1])
                         if idx > max_l:
                             max_l = idx
-                    except ValueError:
+                    except (ValueError, IndexError):
                         pass
             num_layers = max_l + 1
 
         for L in range(num_layers):
-            q_name = f"model.layers.{L}.self_attn.q_proj.weight"
-            k_name = f"model.layers.{L}.self_attn.k_proj.weight"
-            v_name = f"model.layers.{L}.self_attn.v_proj.weight"
-            packed_name = f"model.layers.{L}.self_attn.qkv_proj.weight"
+            for pfx in ("model.layers.", "language_model.model.layers."):
+                q_name = f"{pfx}{L}.self_attn.q_proj.weight"
+                k_name = f"{pfx}{L}.self_attn.k_proj.weight"
+                v_name = f"{pfx}{L}.self_attn.v_proj.weight"
+                packed_name = f"{pfx}{L}.self_attn.qkv_proj.weight"
 
-            q_meta = manifest.get_tensor(q_name) if hasattr(manifest, "get_tensor") else None
-            k_meta = manifest.get_tensor(k_name) if hasattr(manifest, "get_tensor") else None
-            v_meta = manifest.get_tensor(v_name) if hasattr(manifest, "get_tensor") else None
+                q_meta = manifest.get_tensor(q_name) if hasattr(manifest, "get_tensor") else None
+                k_meta = manifest.get_tensor(k_name) if hasattr(manifest, "get_tensor") else None
+                v_meta = manifest.get_tensor(v_name) if hasattr(manifest, "get_tensor") else None
 
-            if q_meta is not None and k_meta is not None and v_meta is not None:
-                if q_meta.dtype.upper() in ("U32", "UINT32", "U8", "UINT8"):
-                    # Pre-quantized weights have separate scales and biases and must not be packed
-                    continue
-                p_meta = PackedTensorMetadata.create_qkv_metadata(
-                    name=packed_name,
-                    q_meta=q_meta,
-                    k_meta=k_meta,
-                    v_meta=v_meta,
-                )
-                self.register(p_meta)
-                registered.append(p_meta)
+                if q_meta is not None and k_meta is not None and v_meta is not None:
+                    if q_meta.dtype.upper() in ("U32", "UINT32", "U8", "UINT8"):
+                        # Pre-quantized weights have separate scales and biases and must not be packed
+                        continue
+                    p_meta = PackedTensorMetadata.create_qkv_metadata(
+                        name=packed_name,
+                        q_meta=q_meta,
+                        k_meta=k_meta,
+                        v_meta=v_meta,
+                    )
+                    self.register(p_meta)
+                    registered.append(p_meta)
         return registered
 
     def synthesize_bytes(self, packed_name: str, host_reader: Any) -> bytes:

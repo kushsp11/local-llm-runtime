@@ -433,6 +433,11 @@ def get_web_ui_html() -> str:
       color: #34d399;
       font-weight: 600;
     }
+    .meta-tag.unsupported {
+      background: rgba(239, 68, 68, 0.2);
+      color: #f87171;
+      font-weight: 600;
+    }
 
     /* Pinned Action Bar at Bottom of Sidebar */
     .sidebar-actions-panel {
@@ -985,8 +990,11 @@ for chunk in stream:
           card.className = 'model-card' + (isSelected ? ' active' : '') + (isResident ? ' is-resident' : '');
           card.onclick = () => selectModel(m.path, card);
 
-          const moeTag = m.is_moe ? '<span class="meta-tag moe">MoE (Mixture of Experts)</span>' : '';
+          const moeTag = m.is_moe ? '<span class="meta-tag moe">MoE</span>' : '';
           const residentTag = isResident ? '<span class="meta-tag resident">🟢 Active in RAM</span>' : '';
+          const unsupportedTag = (m.is_supported === false)
+            ? `<span class="meta-tag unsupported" title="${m.unsupported_reason || ''}">⚠️ ${m.format === 'gguf' ? 'GGUF' : 'Hybrid Linear Attn'} (Unsupported)</span>`
+            : '';
 
           card.innerHTML = `
             <div class="model-card-header">
@@ -996,6 +1004,7 @@ for chunk in stream:
               <span class="meta-tag">${m.size_gb} GB</span>
               <span class="meta-tag">${m.format}</span>
               ${moeTag}
+              ${unsupportedTag}
               ${residentTag}
             </div>
           `;
@@ -1018,6 +1027,13 @@ for chunk in stream:
         alert("Please select a model from the list first.");
         return;
       }
+      const selectedModel = discoveredModels.find(m => m.path === selectedModelPath);
+      if (selectedModel && selectedModel.is_supported === false) {
+        alert(`Cannot load ${selectedModel.name}:\\n\\n${selectedModel.unsupported_reason}`);
+        appendNotice('assistant', `⚠️ <strong>Cannot Load ${selectedModel.name}:</strong><br>${selectedModel.unsupported_reason}`);
+        return;
+      }
+
       const loadBtn = document.getElementById('load-btn');
       const unloadBtn = document.getElementById('unload-btn');
       const originalText = loadBtn.innerHTML;
@@ -1042,7 +1058,7 @@ for chunk in stream:
           body: JSON.stringify(payload)
         });
         const data = await res.json();
-        if (data.status === 'ok') {
+        if (res.ok && data.status === 'ok') {
           loadBtn.innerHTML = '✅ Model Loaded!';
           activeLoadedPath = selectedModelPath;
           updateLoadedState(true, data.model, budgetGb);
@@ -1054,7 +1070,9 @@ for chunk in stream:
             loadDiscoveredModels();
           }, 1200);
         } else {
-          alert('Error loading model: ' + (data.error || 'Unknown error'));
+          const errText = (data && data.error && data.error.message) || data.message || 'Unknown error occurred while loading';
+          alert('Error loading model:\\n\\n' + errText);
+          appendNotice('assistant', `❌ <strong>Load Failed:</strong> ${errText}`);
           loadBtn.innerHTML = originalText;
           loadBtn.disabled = false;
           unloadBtn.disabled = !isModelLoaded;

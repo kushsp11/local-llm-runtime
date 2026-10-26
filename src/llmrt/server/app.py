@@ -469,6 +469,36 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         rep_pen = float(body.get("repetition_penalty", 1.15))
         mode = body.get("mode", "adaptive")
 
+        p = Path(model_path)
+        if not p.exists():
+            self._send_json_error(400, f"Model directory not found: {model_path}")
+            return
+
+        safetensors = list(p.glob("*.safetensors"))
+        ggufs = list(p.glob("*.gguf"))
+        if not safetensors and ggufs:
+            self._send_json_error(
+                400,
+                f"Cannot load GGUF model '{p.name}': GGUF binary format (.gguf) is not supported by the Safetensors MLX engine. Please select a Safetensors or MLX-quantized model."
+            )
+            return
+
+        cfg_file = p / "config.json"
+        if cfg_file.exists():
+            try:
+                with open(cfg_file, "r", encoding="utf-8") as f:
+                    c = json.load(f)
+                    text_cfg = c.get("text_config", {})
+                    ltypes = text_cfg.get("layer_types", c.get("layer_types", []))
+                    if any("linear" in str(lt).lower() for lt in ltypes):
+                        self._send_json_error(
+                            400,
+                            f"Cannot load model '{p.name}': Model uses hybrid Linear Attention (linear_attn / SSM), which is not supported by the Transformer execution engine. Please select a standard Transformer or MoE model (e.g. Qwen3-Coder-30B, Flint-int4, GPT-OSS, or Llama)."
+                        )
+                        return
+            except Exception:
+                pass
+
         new_config = dataclasses.replace(
             self.engine.config,
             model_path=model_path,

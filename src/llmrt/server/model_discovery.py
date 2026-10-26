@@ -99,10 +99,32 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
 
                 # Format detection
                 fmt = "safetensors"
-                if gguf_files:
+                if gguf_files and not safetensors_files:
                     fmt = "gguf"
                 elif any("mlx" in str(f).lower() for f in files) or "mlx" in path.name.lower():
                     fmt = "mlx-quantized"
+
+                # Check architecture compatibility
+                has_linear_attn = False
+                if has_config:
+                    try:
+                        with open(path / "config.json", "r", encoding="utf-8") as f:
+                            cfg = json.load(f)
+                            text_cfg = cfg.get("text_config", {})
+                            ltypes = text_cfg.get("layer_types", cfg.get("layer_types", []))
+                            if any("linear" in str(lt).lower() for lt in ltypes):
+                                has_linear_attn = True
+                    except Exception:
+                        pass
+
+                is_supported = True
+                unsupported_reason = None
+                if fmt == "gguf":
+                    is_supported = False
+                    unsupported_reason = "GGUF binary format (.gguf) is not supported by the Safetensors MLX engine. Please use Safetensors or MLX-quantized format."
+                elif has_linear_attn:
+                    is_supported = False
+                    unsupported_reason = "Hybrid Linear Attention (linear_attn / SSM) layers are not supported by the Transformer engine."
 
                 discovered.append({
                     "id": path.name,
@@ -120,6 +142,8 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
                     "num_experts": num_experts,
                     "active_experts": active_experts,
                     "has_tokenizer": has_tok,
+                    "is_supported": is_supported,
+                    "unsupported_reason": unsupported_reason,
                 })
 
     # Sort largest/most capable models first

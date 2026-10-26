@@ -1038,6 +1038,30 @@ class CausalLM:
         from llmrt.execution.policy import ExecutionPolicy, BackendMode
 
         model_dir = Path(model_path)
+        safetensors = list(model_dir.glob("*.safetensors"))
+        ggufs = list(model_dir.glob("*.gguf"))
+        if not safetensors and ggufs:
+            raise ValueError(
+                f"Cannot load GGUF model '{model_dir.name}': GGUF binary format (.gguf) is not supported by the Safetensors MLX engine. Please use Safetensors or MLX-quantized format."
+            )
+
+        cfg_file = model_dir / "config.json"
+        if cfg_file.exists():
+            try:
+                import json
+                with open(cfg_file, "r", encoding="utf-8") as f:
+                    c = json.load(f)
+                    text_cfg = c.get("text_config", {})
+                    ltypes = text_cfg.get("layer_types", c.get("layer_types", []))
+                    if any("linear" in str(lt).lower() for lt in ltypes):
+                        raise OperatorError(
+                            f"Model '{model_dir.name}' uses hybrid Linear Attention (linear_attn / SSM) layers, which are not currently supported by the Transformer execution engine. Supported architectures: standard Transformer and MoE (Flint, DeepSeek, Mixtral, Qwen3-Coder, LLaMA, GPT-OSS)."
+                        )
+            except OperatorError:
+                raise
+            except Exception:
+                pass
+
         manifest = SafetensorsParser.parse_directory(model_dir)
 
         packed_registry = PackedWeightRegistry()

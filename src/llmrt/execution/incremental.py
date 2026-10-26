@@ -481,8 +481,11 @@ class IncrementalDecoder:
         if self.kv_cache is None:
             if self.head_dim is None:
                 # Infer from q_proj weight: [hidden_dim, hidden_dim] → head_dim = hidden_dim // num_heads
-                q_meta_name = f"model.layers.{self.layer_idx}.self_attn.q_proj.weight"
-                q_meta = self.tensor_meta.get(q_meta_name)
+                q_cands = [
+                    f"model.layers.{self.layer_idx}.self_attn.q_proj.weight",
+                    f"language_model.model.layers.{self.layer_idx}.self_attn.q_proj.weight",
+                ]
+                q_meta = next((self.tensor_meta.get(c) for c in q_cands if c in self.tensor_meta), None)
                 if q_meta is not None and len(q_meta.shape) == 2:
                     hidden_dim = q_meta.shape[1]
                     self.head_dim = hidden_dim // self.num_heads
@@ -519,7 +522,10 @@ class IncrementalDecoder:
             # -----------------------------------------------------------------
             has_packed = (
                 self.memory_manager.packed_registry is not None
-                and self.memory_manager.packed_registry.has(f"model.layers.{self.layer_idx}.self_attn.qkv_proj.weight")
+                and (
+                    self.memory_manager.packed_registry.has(f"model.layers.{self.layer_idx}.self_attn.qkv_proj.weight")
+                    or self.memory_manager.packed_registry.has(f"language_model.model.layers.{self.layer_idx}.self_attn.qkv_proj.weight")
+                )
             )
 
             # M16 & M17: Fast-path execution segment for decode step
