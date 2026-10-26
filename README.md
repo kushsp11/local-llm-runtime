@@ -264,3 +264,4 @@ python benchmarks/transformer_layer_benchmark.py --warmup 3 --repeats 10
 - **`demand_transfers` vs `prefetch_transfers`**: Demand transfers represent execution-blocking synchronous transfers when a required tensor is missing from device memory. Prefetch transfers represent asynchronous background staging from host RAM.
 - **`useful_device_prefetches` vs `unused_device_prefetches`**: Measures prefetch accuracy. In non-sequential graphs, sequential prefetching stages noise tensors (5 unused), whereas execution-aware staging achieves 80% useful prefetch efficiency.
 - **`device_evictions`**: Tracks controlled eviction of unpinned, non-in-flight tensors when device capacity is reached, proving strict adherence to the hard device budget.
+# local-llm-runtime
