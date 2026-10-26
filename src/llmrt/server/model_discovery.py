@@ -1,0 +1,107 @@
+"""Model discovery utility for local-llm-runtime server and UI.
+
+Discovers, inspects, and catalogs pretrained model directories from:
+1. ~/.lmstudio/models
+2. ./models
+3. Custom directories
+"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[dict[str, Any]]:
+    """Scan candidate directories and return catalog of available models."""
+    if search_dirs is None:
+        candidates = [
+            Path.home() / ".lmstudio" / "models",
+            Path("models"),
+            Path.cwd() / "models",
+        ]
+    else:
+        candidates = [Path(p) for p in search_dirs]
+
+    discovered: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    for base_dir in candidates:
+        if not base_dir.exists() or not base_dir.is_dir():
+            continue
+
+        # Look for model directories containing config.json or safetensors/gguf
+        # Traverse up to 3 levels deep (e.g. ~/.lmstudio/models/publisher/model_name)
+        for path in base_dir.glob("**"):
+            if not path.is_dir():
+                continue
+
+            # Check if this directory looks like a model root
+            has_config = (path / "config.json").exists()
+            has_tok = (path / "tokenizer.json").exists()
+            safetensors_files = list(path.glob("*.safetensors"))
+            gguf_files = list(path.glob("*.gguf"))
+
+            if (has_config and (safetensors_files or (path / "model.safetensors.index.json").exists())) or gguf_files:
+                abs_str = str(path.resolve())
+                if abs_str in seen_paths:
+                    continue
+                seen_paths.add(abs_str)
+
+                # Inspect config if available
+                arch = "Unknown"
+                num_layers = None
+                hidden_dim = None
+                num_heads = None
+                num_experts = None
+                active_experts = None
+
+                if has_config:
+                    try:
+                        with open(path / "config.json", "r", encoding="utf-8") as f:
+                            cfg = json.load(f)
+                            arch = cfg.get("architectures", ["Unknown"])[0] if cfg.get("architectures") else cfg.get("model_type", "Unknown")
+                            num_layers = cfg.get("num_hidden_layers", cfg.get("n_layer"))
+                            hidden_dim = cfg.get("hidden_size", cfg.get("n_embd"))
+                            num_heads = cfg.get("num_attention_heads", cfg.get("n_head"))
+                            num_experts = cfg.get("num_experts", cfg.get("n_routed_experts"))
+                            active_experts = cfg.get("num_experts_per_tok", cfg.get("num_active_experts"))
+                    except Exception as e:
+                        logger.debug("Failed to read config for %s: %e", path, e)
+
+                # Calculate total disk size
+                files = [f for f in path.iterdir() if f.is_file()]
+                total_bytes = sum(f.stat().st_size for f in files)
+                total_gb = total_bytes / (1024 ** 3)
+
+                # Format detection
+                fmt = "safetensors"
+                if gguf_files:
+                    fmt = "gguf"
+                elif any("mlx" in str(f).lower() for f in files) or "mlx" in path.name.lower():
+                    fmt = "mlx-quantized"
+
+                is_moe = (num_experts is not None and num_experts > 1)
+
+                discovered.append({
+                    "id": path.name,
+                    "name": path.name,
+                    "path": abs_str,
+                    "format": fmt,
+                    "architecture": arch,
+                    "size_gb": round(total_gb, 2),
+                    "is_moe": is_moe,
+                    "num_layers": num_layers,
+                    "hidden_dim": hidden_dim,
+                    "num_heads": num_heads,
+                    "num_experts": num_experts,
+                    "active_experts": active_experts,
+                    "has_tokenizer": has_tok,
+                })
+
+    # Sort largest/most capable models first
+    discovered.sort(key=lambda m: (m["size_gb"]), reverse=True)
+    return discovered

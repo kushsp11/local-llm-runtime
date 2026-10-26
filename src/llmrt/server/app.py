@@ -1,0 +1,950 @@
+"""M22 — OpenAI-Compatible Local HTTP Server (`llmrt serve`).
+
+Provides production-grade OpenAI v1 endpoints backed directly by the
+local-llm-runtime memory-budgeted execution engine:
+- POST /v1/chat/completions (Standard JSON + Real-time SSE Streaming)
+- POST /v1/completions (Standard JSON + Real-time SSE Streaming)
+- GET  /v1/models (Model catalog)
+- GET  /health (Runtime & device healthcheck)
+
+Injects cutting-edge systems telemetry in custom response headers:
+- x-llmrt-headroom-ratio
+- x-llmrt-scheduling-mode
+- x-llmrt-tok-per-sec
+- x-llmrt-layer-size-mb
+- x-llmrt-quantized
+- x-llmrt-speculative
+"""
+from __future__ import annotations
+
+import dataclasses
+import http.server
+import json
+import logging
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Generator, Sequence
+
+from llmrt.execution.causal_lm import CausalLM
+
+logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class ServerConfig:
+    """Configuration options for llmrt serve."""
+    host: str = "0.0.0.0"
+    port: int = 8000
+    model_path: str = "models/SmolLM2-135M"
+    device_capacity_bytes: int = 1024 * 1024 * 1024  # 1.0 GB
+    kv_budget_bytes: int | None = 64 * 1024 * 1024   # 64 MB
+    execution_mode: str = "segmented"
+    quantize_weights: bool = False
+    quant_bits: int = 4
+    quant_group_size: int = 64
+    speculative: bool = False
+    speculative_k: int = 4
+    api_key: str | None = None
+    enable_attention_sink: bool = True
+    sink_tokens: int = 4
+    sliding_window_size: int | None = 2048
+    repetition_penalty: float = 1.15
+
+
+class LLMRTEngine:
+    """Thread-safe execution engine wrapper for CausalLM."""
+
+    def __init__(
+        self,
+        config: ServerConfig,
+        model: CausalLM | None = None,
+    ) -> None:
+        self.config = config
+        self._lock = threading.Lock()
+        self.model_name = config.model_path
+
+        if model is not None:
+            self.model = model
+        else:
+            logger.info("Loading model for HTTP server: %s", config.model_path)
+            self.model = CausalLM.from_pretrained(
+                config.model_path,
+                device_capacity_bytes=config.device_capacity_bytes,
+                kv_budget_bytes=config.kv_budget_bytes,
+                backend_mode="runtime_mlx",
+                execution_mode=config.execution_mode,
+                enable_prefetch=True,
+                prefetch_lookahead=1,
+                quantize_weights=config.quantize_weights,
+                quant_bits=config.quant_bits,
+                quant_group_size=config.quant_group_size,
+                enable_attention_sink=config.enable_attention_sink,
+                sink_tokens=config.sink_tokens,
+                sliding_window_size=config.sliding_window_size,
+            )
+
+    def switch_model(self, new_config: ServerConfig) -> None:
+        """Dynamically switch or reload the model and hardware configuration under thread lock."""
+        with self._lock:
+            import gc
+            self.model = None
+            gc.collect()
+            try:
+                import mlx.core as mx
+                if hasattr(mx, "metal"):
+                    mx.metal.clear_cache()
+            except Exception:
+                pass
+
+            logger.info("Switching model to: %s", new_config.model_path)
+            self.config = new_config
+            self.model_name = new_config.model_path
+            self.model = CausalLM.from_pretrained(
+                new_config.model_path,
+                device_capacity_bytes=new_config.device_capacity_bytes,
+                kv_budget_bytes=new_config.kv_budget_bytes,
+                backend_mode="runtime_mlx",
+                execution_mode=new_config.execution_mode,
+                enable_prefetch=True,
+                prefetch_lookahead=1,
+                quantize_weights=new_config.quantize_weights,
+                quant_bits=new_config.quant_bits,
+                quant_group_size=new_config.quant_group_size,
+                enable_attention_sink=new_config.enable_attention_sink,
+                sink_tokens=new_config.sink_tokens,
+                sliding_window_size=new_config.sliding_window_size,
+            )
+
+    def get_telemetry(self, elapsed: float = 0.0, tokens: int = 0) -> dict[str, Any]:
+        """Extract current systems and scheduling telemetry."""
+        headroom_ratio = 1.0
+        mode_str = self.config.execution_mode
+        layer_mb = 0.0
+
+        if hasattr(self.model, "multi_layer_decoder") and self.model.multi_layer_decoder:
+            ps = getattr(self.model.multi_layer_decoder, "pipeline_scheduler", None)
+            if ps is not None:
+                ht = getattr(ps, "headroom_telemetry", None)
+                if ht is not None:
+                    headroom_ratio = float(ht.headroom_ratio)
+                    mode_str = str(ht.effective_mode)
+                    layer_mb = float(ht.layer_working_set_bytes) / (1024 * 1024)
+
+        tok_rate = (tokens / elapsed) if elapsed > 0 else 0.0
+        return {
+            "headroom_ratio": headroom_ratio,
+            "scheduling_mode": mode_str,
+            "tok_per_sec": tok_rate,
+            "layer_working_set_mb": layer_mb,
+            "quantized": f"INT{self.config.quant_bits}" if self.config.quantize_weights else "FP16",
+            "speculative": bool(self.config.speculative),
+        }
+
+    def format_chat_prompt(self, messages: list[dict[str, str]]) -> str:
+        """Format OpenAI chat messages into appropriate model prompt text."""
+        # Check if tokenizer has apply_chat_template
+        if hasattr(self.model, "tokenizer") and self.model.tokenizer:
+            raw_tok = getattr(self.model.tokenizer, "_tokenizer", None)
+            # Try transformers AutoTokenizer chat template if present
+            try:
+                from transformers import AutoTokenizer
+                tok = AutoTokenizer.from_pretrained(self.model_name)
+                if getattr(tok, "chat_template", None) is not None:
+                    return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            except Exception:
+                pass
+
+        # Llama-3 format
+        if "llama" in self.model_name.lower():
+            prompt = "<|begin_of_text|>"
+            for m in messages:
+                role = m.get("role", "user")
+                content = m.get("content", "")
+                prompt += f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"
+            prompt += "<|start_header_id|>assistant<|end_header_id|>\n\n"
+            return prompt
+
+        # Standard ChatML fallback
+        prompt = ""
+        for m in messages:
+            role = m.get("role", "user")
+            content = m.get("content", "")
+            prompt += f"<|im_start|>{role}\n{content}<|im_end|>\n"
+        prompt += "<|im_start|>assistant\n"
+        return prompt
+
+    def count_tokens(self, text: str) -> int:
+        """Count tokens in text using tokenizer if available."""
+        if hasattr(self.model, "tokenizer") and self.model.tokenizer:
+            try:
+                return len(self.model.tokenizer.encode(text, add_bos=False))
+            except Exception:
+                pass
+        return max(1, len(text.split()))
+
+    def generate_sync(
+        self,
+        prompt: str,
+        max_new_tokens: int = 64,
+        speculative: bool | None = None,
+        repetition_penalty: float | None = None,
+    ) -> tuple[str, dict[str, Any], int]:
+        """Synchronously generate text and telemetry under thread lock."""
+        with self._lock:
+            use_spec = self.config.speculative if speculative is None else speculative
+            rep_pen = self.config.repetition_penalty if repetition_penalty is None else repetition_penalty
+            t0 = time.perf_counter()
+            token_count = 0
+            chunks: list[str] = []
+
+            if use_spec and hasattr(self.model, "generate_speculative_stream"):
+                gen = self.model.generate_speculative_stream(
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    draft_k=self.config.speculative_k,
+                )
+            else:
+                gen = self.model.generate_stream(
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    use_batched_prefill=True,
+                    repetition_penalty=rep_pen,
+                )
+
+            for chunk in gen:
+                if any(eos_tag in chunk for eos_tag in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>")):
+                    break
+                chunks.append(chunk)
+                token_count += 1
+
+            elapsed = time.perf_counter() - t0
+            full_text = "".join(chunks)
+            telem = self.get_telemetry(elapsed=elapsed, tokens=token_count)
+            return full_text, telem, token_count
+
+    def generate_streaming_chunks(
+        self,
+        prompt: str,
+        max_new_tokens: int = 64,
+        speculative: bool | None = None,
+        repetition_penalty: float | None = None,
+    ) -> Generator[str, None, dict[str, Any]]:
+        """Yield generated chunks in real-time under thread lock."""
+        with self._lock:
+            use_spec = self.config.speculative if speculative is None else speculative
+            rep_pen = self.config.repetition_penalty if repetition_penalty is None else repetition_penalty
+            t0 = time.perf_counter()
+            token_count = 0
+
+            if use_spec and hasattr(self.model, "generate_speculative_stream"):
+                gen = self.model.generate_speculative_stream(
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    draft_k=self.config.speculative_k,
+                )
+            else:
+                gen = self.model.generate_stream(
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    use_batched_prefill=True,
+                    repetition_penalty=rep_pen,
+                )
+
+            for chunk in gen:
+                if any(eos_tag in chunk for eos_tag in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>")):
+                    break
+                token_count += 1
+                yield chunk
+
+            elapsed = time.perf_counter() - t0
+            return self.get_telemetry(elapsed=elapsed, tokens=token_count)
+
+
+class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP Request Handler implementing OpenAI v1 API endpoints."""
+
+    # Attached at server creation time
+    engine: LLMRTEngine
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Suppress default HTTP server stderr spew; log at debug level."""
+        logger.debug("%s - - [%s] %s", self.address_string(), self.log_date_time_string(), format % args)
+
+    def _send_cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, x-llmrt-speculative")
+
+    def do_OPTIONS(self) -> None:
+        """Handle CORS preflight requests."""
+        self.send_response(204)
+        self._send_cors_headers()
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        """Route GET requests: /, /health, /v1/models, /api/models."""
+        parsed_path = self.path.split("?")[0].rstrip("/")
+        if parsed_path == "":
+            parsed_path = "/"
+
+        if parsed_path in ("/", "/index.html", "/ui"):
+            self._handle_ui()
+        elif parsed_path in ("/health", "/v1/health"):
+            self._handle_health()
+        elif parsed_path == "/v1/models":
+            self._handle_models()
+        elif parsed_path == "/api/models":
+            self._handle_api_models()
+        else:
+            self._send_json_error(404, f"Unknown endpoint '{self.path}'")
+
+    def do_POST(self) -> None:
+        """Route POST requests: /v1/chat/completions, /v1/completions, /v1/messages, /api/models/load."""
+        parsed_path = self.path.split("?")[0].rstrip("/")
+
+        # Check API key if configured
+        if self.engine.config.api_key:
+            auth_header = self.headers.get("Authorization", "")
+            expected = f"Bearer {self.engine.config.api_key}"
+            x_api_key = self.headers.get("x-api-key", "")
+            if auth_header != expected and x_api_key != self.engine.config.api_key:
+                self._send_json_error(401, "Invalid or missing Authorization header")
+                return
+
+        if parsed_path == "/v1/chat/completions":
+            self._handle_chat_completions()
+        elif parsed_path == "/v1/completions":
+            self._handle_completions()
+        elif parsed_path in ("/v1/messages", "/messages"):
+            self._handle_anthropic_messages()
+        elif parsed_path == "/api/models/load":
+            self._handle_api_load_model()
+        else:
+            self._send_json_error(404, f"Unknown endpoint '{self.path}'")
+
+    # -------------------------------------------------------------------------
+    # Route Handlers
+    # -------------------------------------------------------------------------
+
+    def _handle_ui(self) -> None:
+        """Serve the local Web UI dashboard."""
+        from llmrt.server.web_ui import get_web_ui_html
+        html = get_web_ui_html().encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(html)))
+        self._send_cors_headers()
+        self.end_headers()
+        self.wfile.write(html)
+        self.wfile.flush()
+
+    def _handle_api_models(self) -> None:
+        """Return discovered local models and currently active model."""
+        from llmrt.server.model_discovery import discover_local_models
+        models = discover_local_models()
+        payload = {
+            "models": models,
+            "current_model": {
+                "name": Path(self.engine.model_name).name,
+                "path": str(Path(self.engine.model_name).resolve()),
+                "budget_gb": self.engine.config.device_capacity_bytes / (1024 ** 3),
+                "kv_budget_mb": (self.engine.config.kv_budget_bytes or 0) / (1024 ** 2),
+                "mode": self.engine.config.execution_mode,
+                "repetition_penalty": self.engine.config.repetition_penalty,
+            }
+        }
+        self._send_json_response(200, payload)
+
+    def _handle_api_load_model(self) -> None:
+        """Switch active model and memory budget on the fly."""
+        body = self._read_json_body()
+        if not body:
+            return
+        model_path = body.get("model_path") or self.engine.config.model_path
+        budget_gb = float(body.get("budget_gb", 2.0))
+        kv_budget_mb = float(body.get("kv_budget_mb", 4.0))
+        rep_pen = float(body.get("repetition_penalty", 1.15))
+        mode = body.get("mode", "adaptive")
+
+        new_config = dataclasses.replace(
+            self.engine.config,
+            model_path=model_path,
+            device_capacity_bytes=int(budget_gb * 1024 * 1024 * 1024),
+            kv_budget_bytes=int(kv_budget_mb * 1024 * 1024),
+            execution_mode=mode,
+            repetition_penalty=rep_pen,
+        )
+        try:
+            self.engine.switch_model(new_config)
+            self._send_json_response(200, {"status": "ok", "model": Path(model_path).name})
+        except Exception as e:
+            logger.error("Failed to switch model to %s: %s", model_path, e)
+            self._send_json_error(500, f"Failed to switch model: {e}")
+
+    def _handle_health(self) -> None:
+        """Return runtime health status and hardware profile."""
+        payload = {
+            "status": "ok",
+            "version": "0.1.0",
+            "model": self.engine.model_name,
+            "device": "apple_silicon",
+            "quantization": f"INT{self.engine.config.quant_bits}" if self.engine.config.quantize_weights else "FP16",
+            "speculative": bool(self.engine.config.speculative),
+        }
+        self._send_json_response(200, payload)
+
+    def _handle_models(self) -> None:
+        """Return OpenAI model catalog JSON listing all available local models."""
+        from llmrt.server.model_discovery import discover_local_models
+        discovered = discover_local_models()
+        data = [
+            {
+                "id": self.engine.model_name,
+                "object": "model",
+                "created": 1700000000,
+                "owned_by": "llmrt",
+                "permission": [],
+                "root": self.engine.model_name,
+                "parent": None,
+            }
+        ]
+        for m in discovered:
+            if m["id"] != self.engine.model_name:
+                data.append({
+                    "id": m["id"],
+                    "object": "model",
+                    "created": 1700000000,
+                    "owned_by": "llmrt",
+                    "permission": [],
+                    "root": m["path"],
+                    "parent": None,
+                })
+        payload = {
+            "object": "list",
+            "data": data,
+        }
+        self._send_json_response(200, payload)
+
+    def _handle_chat_completions(self) -> None:
+        """Handle /v1/chat/completions."""
+        body = self._read_json_body()
+        if body is None:
+            return
+
+        messages = body.get("messages")
+        if not messages or not isinstance(messages, list):
+            self._send_json_error(400, "Field 'messages' must be a non-empty list of message dicts")
+            return
+
+        stream = bool(body.get("stream", False))
+        max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 64)
+        rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+        speculative_req = body.get("speculative", None)
+        if speculative_req is None:
+            h_spec = self.headers.get("x-llmrt-speculative", "").lower()
+            if h_spec in ("true", "1", "yes"):
+                speculative_req = True
+
+        prompt = self.engine.format_chat_prompt(messages)
+        req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        created = int(time.time())
+
+        if stream:
+            self._stream_chat_response(req_id, created, prompt, max_tokens, speculative_req, rep_pen)
+        else:
+            self._sync_chat_response(req_id, created, prompt, max_tokens, speculative_req, rep_pen)
+
+    def _handle_anthropic_messages(self) -> None:
+        """Handle Anthropic Messages API (POST /v1/messages) for Claude Code and Anthropic clients."""
+        body = self._read_json_body()
+        if body is None:
+            return
+
+        messages = body.get("messages", [])
+        system_prompt = body.get("system")
+        if system_prompt:
+            if isinstance(system_prompt, list):
+                system_text = " ".join(s.get("text", "") for s in system_prompt if isinstance(s, dict))
+            else:
+                system_text = str(system_prompt)
+            messages = [{"role": "system", "content": system_text}] + list(messages)
+
+        stream = bool(body.get("stream", False))
+        max_tokens = int(body.get("max_tokens") or 1024)
+        rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+
+        prompt = self.engine.format_chat_prompt(messages)
+        req_id = f"msg_{uuid.uuid4().hex[:20]}"
+
+        if stream:
+            self._stream_anthropic_response(req_id, prompt, max_tokens, rep_pen)
+        else:
+            self._sync_anthropic_response(req_id, prompt, max_tokens, rep_pen)
+
+    def _handle_completions(self) -> None:
+        """Handle /v1/completions."""
+        body = self._read_json_body()
+        if body is None:
+            return
+
+        prompt = body.get("prompt")
+        if not prompt or not isinstance(prompt, str):
+            self._send_json_error(400, "Field 'prompt' must be a non-empty string")
+            return
+
+        stream = bool(body.get("stream", False))
+        max_tokens = int(body.get("max_tokens") or 64)
+        speculative_req = body.get("speculative", None)
+
+        req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
+        created = int(time.time())
+
+        if stream:
+            self._stream_completion_response(req_id, created, prompt, max_tokens, speculative_req)
+        else:
+            self._sync_completion_response(req_id, created, prompt, max_tokens, speculative_req)
+
+    # -------------------------------------------------------------------------
+    # Execution & Streaming Helpers
+    # -------------------------------------------------------------------------
+
+    def _sync_chat_response(
+        self,
+        req_id: str,
+        created: int,
+        prompt: str,
+        max_tokens: int,
+        speculative: bool | None,
+        repetition_penalty: float | None = None,
+    ) -> None:
+        """Execute chat completion and send complete JSON response."""
+        full_text, telem, token_count = self.engine.generate_sync(
+            prompt, max_new_tokens=max_tokens, speculative=speculative, repetition_penalty=repetition_penalty
+        )
+        prompt_tokens = self.engine.count_tokens(prompt)
+
+        payload = {
+            "id": req_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": self.engine.model_name,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": full_text,
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": token_count,
+                "total_tokens": prompt_tokens + token_count,
+            },
+        }
+        self._send_json_response(200, payload, extra_headers=self._telem_to_headers(telem))
+
+    def _sync_anthropic_response(
+        self,
+        req_id: str,
+        prompt: str,
+        max_tokens: int,
+        repetition_penalty: float | None = None,
+    ) -> None:
+        """Execute Anthropic completion and send JSON response."""
+        full_text, telem, token_count = self.engine.generate_sync(
+            prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+        )
+        prompt_tokens = self.engine.count_tokens(prompt)
+        payload = {
+            "id": req_id,
+            "type": "message",
+            "role": "assistant",
+            "model": self.engine.model_name,
+            "content": [{"type": "text", "text": full_text}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": prompt_tokens,
+                "output_tokens": token_count,
+            },
+        }
+        self._send_json_response(200, payload, extra_headers=self._telem_to_headers(telem))
+
+    def _stream_anthropic_response(
+        self,
+        req_id: str,
+        prompt: str,
+        max_tokens: int,
+        repetition_penalty: float | None = None,
+    ) -> None:
+        """Stream Anthropic tokens for Claude Code."""
+        prompt_tokens = self.engine.count_tokens(prompt)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self._send_cors_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        def send_anthropic_event(event_type: str, data_dict: dict[str, Any]) -> None:
+            msg = f"event: {event_type}\ndata: {json.dumps(data_dict)}\n\n"
+            self.wfile.write(msg.encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            # 1. message_start
+            send_anthropic_event("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": req_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": self.engine.model_name,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": prompt_tokens, "output_tokens": 1},
+                }
+            })
+
+            # 2. content_block_start
+            send_anthropic_event("content_block_start", {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            })
+
+            # 3. content_block_delta
+            gen = self.engine.generate_streaming_chunks(
+                prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+            )
+            token_count = 0
+            for chunk_text in gen:
+                token_count += 1
+                send_anthropic_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": chunk_text},
+                })
+
+            # 4. content_block_stop
+            send_anthropic_event("content_block_stop", {
+                "type": "content_block_stop",
+                "index": 0,
+            })
+
+            # 5. message_delta
+            send_anthropic_event("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": token_count},
+            })
+
+            # 6. message_stop
+            send_anthropic_event("message_stop", {
+                "type": "message_stop",
+            })
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected during Anthropic stream")
+
+    def _stream_chat_response(
+        self,
+        req_id: str,
+        created: int,
+        prompt: str,
+        max_tokens: int,
+        speculative: bool | None,
+        repetition_penalty: float | None = None,
+    ) -> None:
+        """Stream chat completion tokens in real-time as SSE chunks."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self._send_cors_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        # Send initial role chunk
+        role_chunk = {
+            "id": req_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": self.engine.model_name,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": ""},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        self._write_sse_event(role_chunk)
+
+        try:
+            gen = self.engine.generate_streaming_chunks(
+                prompt, max_new_tokens=max_tokens, speculative=speculative, repetition_penalty=repetition_penalty
+            )
+            for chunk_text in gen:
+                chunk_obj = {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": self.engine.model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": chunk_text},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                self._write_sse_event(chunk_obj)
+
+            # Send finish chunk
+            finish_chunk = {
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": self.engine.model_name,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            self._write_sse_event(finish_chunk)
+            self._write_sse_raw("[DONE]")
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected during chat stream")
+
+    def _sync_completion_response(
+        self,
+        req_id: str,
+        created: int,
+        prompt: str,
+        max_tokens: int,
+        speculative: bool | None,
+    ) -> None:
+        """Execute text completion and send complete JSON response."""
+        full_text, telem, token_count = self.engine.generate_sync(
+            prompt, max_new_tokens=max_tokens, speculative=speculative
+        )
+        prompt_tokens = self.engine.count_tokens(prompt)
+
+        payload = {
+            "id": req_id,
+            "object": "text_completion",
+            "created": created,
+            "model": self.engine.model_name,
+            "choices": [
+                {
+                    "text": full_text,
+                    "index": 0,
+                    "logprobs": None,
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": token_count,
+                "total_tokens": prompt_tokens + token_count,
+            },
+        }
+        self._send_json_response(200, payload, extra_headers=self._telem_to_headers(telem))
+
+    def _stream_completion_response(
+        self,
+        req_id: str,
+        created: int,
+        prompt: str,
+        max_tokens: int,
+        speculative: bool | None,
+    ) -> None:
+        """Stream text completion tokens in real-time as SSE chunks."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self._send_cors_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        try:
+            gen = self.engine.generate_streaming_chunks(
+                prompt, max_new_tokens=max_tokens, speculative=speculative
+            )
+            for chunk_text in gen:
+                chunk_obj = {
+                    "id": req_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": self.engine.model_name,
+                    "choices": [
+                        {
+                            "text": chunk_text,
+                            "index": 0,
+                            "logprobs": None,
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                self._write_sse_event(chunk_obj)
+
+            finish_chunk = {
+                "id": req_id,
+                "object": "text_completion",
+                "created": created,
+                "model": self.engine.model_name,
+                "choices": [
+                    {
+                        "text": "",
+                        "index": 0,
+                        "logprobs": None,
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            self._write_sse_event(finish_chunk)
+            self._write_sse_raw("[DONE]")
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected during completion stream")
+
+    # -------------------------------------------------------------------------
+    # I/O Utilities
+    # -------------------------------------------------------------------------
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        """Parse incoming JSON request body."""
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length <= 0:
+                self._send_json_error(400, "Empty request body")
+                return None
+            body_bytes = self.rfile.read(content_length)
+            return json.loads(body_bytes.decode("utf-8"))
+        except Exception as e:
+            self._send_json_error(400, f"Malformed JSON: {e}")
+            return None
+
+    def _telem_to_headers(self, telem: dict[str, Any]) -> dict[str, str]:
+        """Convert telemetry dict to custom HTTP headers."""
+        return {
+            "x-llmrt-headroom-ratio": f"{telem['headroom_ratio']:.2f}",
+            "x-llmrt-scheduling-mode": str(telem["scheduling_mode"]),
+            "x-llmrt-tok-per-sec": f"{telem['tok_per_sec']:.2f}",
+            "x-llmrt-layer-size-mb": f"{telem['layer_working_set_mb']:.1f}",
+            "x-llmrt-quantized": str(telem["quantized"]),
+            "x-llmrt-speculative": str(telem["speculative"]).lower(),
+        }
+
+    def _send_json_response(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        """Send formatted JSON response with standard and custom headers."""
+        body_bytes = json.dumps(payload, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body_bytes)))
+        self._send_cors_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body_bytes)
+        self.wfile.flush()
+
+    def _send_json_error(self, status: int, message: str) -> None:
+        """Send standard OpenAI error payload."""
+        payload = {
+            "error": {
+                "message": message,
+                "type": "invalid_request_error" if status < 500 else "api_error",
+                "param": None,
+                "code": status,
+            }
+        }
+        self._send_json_response(status, payload)
+
+    def _write_sse_event(self, data_obj: dict[str, Any]) -> None:
+        """Send an SSE data event."""
+        payload_str = f"data: {json.dumps(data_obj)}\n\n"
+        self.wfile.write(payload_str.encode("utf-8"))
+        self.wfile.flush()
+
+    def _write_sse_raw(self, raw_data: str) -> None:
+        """Send raw SSE string (e.g. data: [DONE])."""
+        payload_str = f"data: {raw_data}\n\n"
+        self.wfile.write(payload_str.encode("utf-8"))
+        self.wfile.flush()
+
+
+def create_server(
+    config: ServerConfig,
+    engine: LLMRTEngine | None = None,
+) -> http.server.ThreadingHTTPServer:
+    """Create a configured ThreadingHTTPServer instance."""
+    if engine is None:
+        engine = LLMRTEngine(config=config)
+
+    class BoundHandler(OpenAIHTTPRequestHandler):
+        pass
+
+    BoundHandler.engine = engine
+    return http.server.ThreadingHTTPServer((config.host, config.port), BoundHandler)
+
+
+def run_server(config: ServerConfig, open_browser: bool = False) -> None:
+    """Run the OpenAI & Anthropic-compatible HTTP server with Web UI until interrupted."""
+    server = create_server(config)
+    q_info = f" | Quantization: INT{config.quant_bits}" if config.quantize_weights else ""
+    spec_info = f" | Speculative Decoding (K={config.speculative_k})" if config.speculative else ""
+
+    host_display = "localhost" if config.host in ("0.0.0.0", "127.0.0.1") else config.host
+    web_url = f"http://{host_display}:{config.port}/"
+
+    print("=" * 72)
+    print("  🚀 llmrt Local LLM Runtime & Server")
+    print(f"  Interactive Web UI:   {web_url}")
+    print(f"  OpenAI API Base:      http://{host_display}:{config.port}/v1")
+    print(f"  Claude Code Config:   export ANTHROPIC_BASE_URL=\"http://{host_display}:{config.port}\"")
+    print("  Endpoints:")
+    print(f"    GET  /                    (Interactive Dashboard & Chat UI)")
+    print(f"    POST /v1/chat/completions (OpenAI Chat / Codex / ChatGPT App)")
+    print(f"    POST /v1/messages         (Anthropic Messages API for Claude Code)")
+    print(f"    GET  /v1/models           (OpenAI Model Catalog)")
+    print(f"    GET  /api/models          (Local Model Discovery)")
+    print(f"  Active Model:  {config.model_path}")
+    print(f"  Memory Budget: {config.device_capacity_bytes / (1024**3):.2f} GB | Mode: {config.execution_mode}{q_info}{spec_info}")
+    print("=" * 72)
+    print("Press Ctrl+C to shut down gracefully.\n")
+
+    if open_browser:
+        try:
+            import webbrowser
+            webbrowser.open(web_url)
+        except Exception:
+            pass
+
+    try:
+        server.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        print("\nShutting down server...")
+    finally:
+        server.server_close()
+        print("Server stopped cleanly.")

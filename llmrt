@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# LLMRT CLI Shortcut Runner
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV_PYTHON="$SCRIPT_DIR/.venv/bin/python"
+
+if [ ! -f "$VENV_PYTHON" ]; then
+    echo "Virtual environment not found at $VENV_PYTHON"
+    exit 1
+fi
+
+export PYTHONPATH="$SCRIPT_DIR/src:$PYTHONPATH"
+exec "$VENV_PYTHON" -m llmrt "$@"
