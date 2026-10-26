@@ -376,6 +376,13 @@ class AppleSiliconDeviceBackend:
                 )
             elif op_name in ("fused_mlp", "fused_swiglu"):
                 x = inputs[0].device_handle
+                if (
+                    getattr(inputs[1], "quant_weight", None) is not None
+                    or hasattr(inputs[1].device_handle, "scales")
+                    or getattr(inputs[2], "quant_weight", None) is not None
+                    or getattr(inputs[3], "quant_weight", None) is not None
+                ):
+                    raise NotImplementedError("fused_mlp does not support quantized weights")
                 gw = inputs[1].device_handle
                 uw = inputs[2].device_handle
                 dw = inputs[3].device_handle

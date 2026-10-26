@@ -175,6 +175,23 @@ class LLMRTEngine:
 
         m_lower = self.model_name.lower()
 
+        # 0. Flint format
+        if "flint" in m_lower:
+            prompt = "<|begin_of_text|>"
+            for m in messages:
+                role = m.get("role", "user")
+                content = m.get("content", "")
+                if role == "system":
+                    prompt += f"<|system|>{content}"
+                elif role == "developer":
+                    prompt += f"<|developer|>{content}"
+                elif role == "user":
+                    prompt += f"<|user|>{content}"
+                elif role == "assistant":
+                    prompt += f"<|assistant|>{content}"
+            prompt += "<|assistant|>"
+            return prompt
+
         # 1. Llama-3 format
         if "llama" in m_lower:
             prompt = "<|begin_of_text|>"

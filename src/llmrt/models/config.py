@@ -32,6 +32,8 @@ class ModelConfig:
     rms_norm_eps: float = 1e-5
     bos_token_id: int = 1
     eos_token_id: int = 2
+    eos_token_ids: list[int] = field(default_factory=list)
+    no_rope_layer_indices: list[int] = field(default_factory=list)
     num_local_experts: int = 0
     num_experts_per_tok: int = 0
     moe_intermediate_size: int = 0
@@ -42,6 +44,12 @@ class ModelConfig:
     @property
     def is_moe(self) -> bool:
         return self.num_local_experts > 1 or self.num_experts_per_tok > 0
+
+    def __getattr__(self, name: str) -> Any:
+        extra = self.__dict__.get("extra")
+        if extra and name in extra:
+            return extra[name]
+        raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{name}'")
 
     def __post_init__(self) -> None:
         if self.head_dim is None or self.head_dim <= 0:
@@ -76,8 +84,14 @@ class ModelConfig:
         if isinstance(bos_id, list):
             bos_id = bos_id[0] if bos_id else 1
         eos_id = d.get("eos_token_id", 2)
+        eos_token_ids = []
         if isinstance(eos_id, list):
+            eos_token_ids = [int(x) for x in eos_id]
             eos_id = eos_id[0] if eos_id else 2
+        elif eos_id is not None:
+            eos_token_ids = [int(eos_id)]
+
+        no_rope_layer_indices = [int(x) for x in (d.get("no_rope_layer_indices") or [])]
 
         tie_emb = bool(d.get("tie_word_embeddings", False))
         torch_dtype = str(d.get("torch_dtype", "float32"))
@@ -107,7 +121,7 @@ class ModelConfig:
             "rms_norm_eps", "bos_token_id", "eos_token_id", "tie_word_embeddings",
             "torch_dtype", "rope_traditional", "num_local_experts", "num_experts",
             "n_routed_experts", "num_experts_per_tok", "num_experts_per_token",
-            "top_k", "moe_intermediate_size",
+            "top_k", "moe_intermediate_size", "no_rope_layer_indices",
         }
         extra = {k: v for k, v in d.items() if k not in known_keys}
 
@@ -129,6 +143,8 @@ class ModelConfig:
             rms_norm_eps=rms_norm_eps,
             bos_token_id=int(bos_id) if bos_id is not None else 1,
             eos_token_id=int(eos_id) if eos_id is not None else 2,
+            eos_token_ids=eos_token_ids,
+            no_rope_layer_indices=no_rope_layer_indices,
             num_local_experts=num_local_experts,
             num_experts_per_tok=num_experts_per_tok,
             moe_intermediate_size=moe_intermediate_size,

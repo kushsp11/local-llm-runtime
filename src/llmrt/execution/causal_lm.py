@@ -297,8 +297,8 @@ class CausalLM:
             embed_pfx = self.embed_tokens_name[:-7] if self.embed_tokens_name.endswith(".weight") else self.embed_tokens_name
             scales_key = f"{embed_pfx}.scales"
             biases_key = f"{embed_pfx}.biases"
-            # Check if embedding weights are pre-quantized (e.g. U32 with scales & biases)
-            if emb_w.dtype == mx.uint32 and scales_key in self.tensor_meta:
+            # Check if embedding weights are pre-quantized (scales & biases exist)
+            if scales_key in self.tensor_meta:
                 scales_buf = self._get_weight_buffer(scales_key)
                 biases_buf = self._get_weight_buffer(biases_key)
                 emb_s = scales_buf.device_handle
@@ -312,7 +312,17 @@ class CausalLM:
                     sub_w = emb_w[arr_ids, :]
                     sub_s = emb_s[arr_ids, :]
                     sub_b = emb_b[arr_ids, :]
-                row = mx.dequantize(sub_w, sub_s, sub_b, group_size=64, bits=4)
+
+                if hasattr(sub_w, "dtype") and sub_w.dtype == mx.uint8:
+                    sub_w = sub_w.view(mx.uint32)
+
+                group_size = 64
+                in_feat = sub_s.shape[-1] * group_size
+                meta = self.tensor_meta[self.embed_tokens_name]
+                elem_bytes = 4 if "32" in meta.dtype.upper() else 1
+                packed_bytes = meta.shape[-1] * elem_bytes
+                q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else 4
+                row = mx.dequantize(sub_w, sub_s, sub_b, group_size=group_size, bits=q_bits)
             else:
                 if len(ids) == 1:
                     row = emb_w[ids[0] : ids[0] + 1, :]
@@ -575,8 +585,13 @@ class CausalLM:
             if isinstance(stop_eos, (list, tuple, set))
             else {stop_eos}
         )
+        if self.manifest and self.manifest.config:
+            cfg_eos_ids = getattr(self.manifest.config, "eos_token_ids", None)
+            if cfg_eos_ids:
+                stop_set.update(cfg_eos_ids)
+
         if self.tokenizer is not None and eos_token_id is None:
-            for eos_str in ("<|endoftext|>", "<|im_end|>", "<|eot_id|>", "</s>"):
+            for eos_str in ("<|endoftext|>", "<|end_of_text|>", "<|im_end|>", "<|eot_id|>", "</s>"):
                 try:
                     tok_ids = self.tokenizer.encode(eos_str, add_bos=False)
                     if len(tok_ids) == 1:
@@ -673,8 +688,13 @@ class CausalLM:
             if isinstance(stop_eos, (list, tuple, set))
             else {stop_eos}
         )
+        if self.manifest and self.manifest.config:
+            cfg_eos_ids = getattr(self.manifest.config, "eos_token_ids", None)
+            if cfg_eos_ids:
+                stop_set.update(cfg_eos_ids)
+
         if self.tokenizer is not None and eos_token_id is None:
-            for eos_str in ("<|endoftext|>", "<|im_end|>", "<|eot_id|>", "</s>"):
+            for eos_str in ("<|endoftext|>", "<|end_of_text|>", "<|im_end|>", "<|eot_id|>", "</s>"):
                 try:
                     tok_ids = self.tokenizer.encode(eos_str, add_bos=False)
                     if len(tok_ids) == 1:

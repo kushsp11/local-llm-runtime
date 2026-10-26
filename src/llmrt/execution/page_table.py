@@ -113,6 +113,7 @@ def paged_attention(
     scale: float | None = None,
     backend: Any = None,
     use_online_softmax: bool = True,
+    softmax_offset: Any | None = None,
 ) -> Any:
     """Compute attention of query Q over logical KV pages.
 
@@ -129,6 +130,8 @@ def paged_attention(
         If True, computes attention page-by-page using online softmax accumulation without
         materializing a single giant contiguous concatenated KV buffer.
         If False, falls back to concatenated SDPA.
+    softmax_offset : mx.array | None
+        Optional per-head attention sink logit tensor (shape [num_heads]) used by models like Flint.
 
     Returns
     -------
@@ -157,13 +160,13 @@ def paged_attention(
 
     # Check if native Metal execution backend is selected
     if backend is not None and getattr(backend, "backend_name", "").startswith("Native Metal"):
-        if seq_q == 1 and use_online_softmax and hasattr(backend, "paged_attention_step"):
+        if seq_q == 1 and use_online_softmax and hasattr(backend, "paged_attention_step") and softmax_offset is None:
             return backend.paged_attention_step(q_4d, pages, scale=scale)
-        elif seq_q > 1 and getattr(backend, "prefill_variant", "mlx_reference") == "metal_tiled" and hasattr(backend, "prefill_paged_attention"):
+        elif seq_q > 1 and getattr(backend, "prefill_variant", "mlx_reference") == "metal_tiled" and hasattr(backend, "prefill_paged_attention") and softmax_offset is None:
             return backend.prefill_paged_attention(q_4d, pages, scale=scale)
 
-    # If query has multiple tokens (e.g. batched prefill chunk), use chunked SDPA with causal mask
-    if seq_q > 1 or not use_online_softmax:
+    # If query has multiple tokens (e.g. batched prefill chunk), or if softmax_offset is present, use chunked attention
+    if seq_q > 1 or not use_online_softmax or softmax_offset is not None:
         k_parts = [p.k_device for p in pages if p.k_device is not None]
         v_parts = [p.v_device for p in pages if p.v_device is not None]
         if len(k_parts) == 1:
@@ -177,6 +180,36 @@ def paged_attention(
         v_4d = v_full[None, ...]
         total_kv = k_full.shape[1]
 
+        mask = None
+        if seq_q > 1:
+            # Chunked causal mask: token i in Q attends to positions 0 .. (total_kv - seq_q + i)
+            s_past = total_kv - seq_q
+            col_idx = mx.arange(total_kv)[None, :]
+            row_limits = mx.arange(s_past, total_kv)[:, None]
+            mask = (col_idx <= row_limits)[None, None, ...]
+
+        if softmax_offset is not None:
+            # Learned attention sink logit (e.g. Flint)
+            if num_heads != k_4d.shape[1]:
+                n_rep = num_heads // k_4d.shape[1]
+                k_exp = mx.repeat(k_4d[:, :, None, :, :], n_rep, axis=2).reshape(1, num_heads, total_kv, head_dim)
+                v_exp = mx.repeat(v_4d[:, :, None, :, :], n_rep, axis=2).reshape(1, num_heads, total_kv, head_dim)
+            else:
+                k_exp = k_4d
+                v_exp = v_4d
+
+            scores = mx.matmul(q_4d.astype(mx.float32), k_exp.astype(mx.float32).transpose(0, 1, 3, 2)) * scale
+            if mask is not None:
+                scores = mx.where(mask, scores, -1e9)
+
+            sinks = softmax_offset.reshape(1, num_heads, 1, 1).astype(mx.float32)
+            sinks = mx.broadcast_to(sinks, (*scores.shape[:-1], 1))
+            scores_with_sink = mx.concatenate([scores, sinks], axis=-1)
+            weights = mx.softmax(scores_with_sink, axis=-1)[..., :-1].astype(v_4d.dtype)
+            out = mx.matmul(weights, v_exp)
+            mx.eval(out)
+            return out
+
         if seq_q > 1 and total_kv > 2048:
             from llmrt.execution.tiled_attention import tiled_online_softmax_attention
             s_past = total_kv - seq_q
@@ -184,14 +217,6 @@ def paged_attention(
                 q_4d, k_4d, v_4d, scale=scale, is_causal=True, offset=s_past
             )
         else:
-            mask = None
-            if seq_q > 1:
-                # Chunked causal mask: token i in Q attends to positions 0 .. (total_kv - seq_q + i)
-                s_past = total_kv - seq_q
-                col_idx = mx.arange(total_kv)[None, :]
-                row_limits = mx.arange(s_past, total_kv)[:, None]
-                mask = (col_idx <= row_limits)[None, None, ...]
-
             out = mx.fast.scaled_dot_product_attention(q_4d, k_4d, v_4d, scale=scale, mask=mask)
         mx.eval(out)
         return out

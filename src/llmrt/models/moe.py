@@ -27,6 +27,7 @@ class MoEConfig:
     top_k: int = 2
     norm_topk_prob: bool = True
     router_bias: bool = False
+    scoring_func: str = "softmax"  # 'softmax' or 'sigmoid'
 
     @property
     def sparse_ratio(self) -> float:
@@ -118,14 +119,30 @@ class MoERouter:
         selected_indices = [idx for idx, _ in topk_items]
         selected_raw_scores = [score for _, score in topk_items]
 
-        # Numerically stable softmax over top-k scores
-        max_score = max(selected_raw_scores)
-        exp_scores = [math.exp(s - max_score) for s in selected_raw_scores]
-        sum_exp = sum(exp_scores)
-        if self.config.norm_topk_prob and sum_exp > 0:
-            weights = [s / sum_exp for s in exp_scores]
+        scoring_func = getattr(self.config, "scoring_func", "softmax") or "softmax"
+        if scoring_func == "sigmoid":
+            def _sigmoid(x: float) -> float:
+                if x >= 0:
+                    return 1.0 / (1.0 + math.exp(-x))
+                else:
+                    z = math.exp(x)
+                    return z / (1.0 + z)
+
+            sig_scores = [_sigmoid(s) for s in selected_raw_scores]
+            sum_sig = sum(sig_scores)
+            if self.config.norm_topk_prob and sum_sig > 0:
+                weights = [s / sum_sig for s in sig_scores]
+            else:
+                weights = sig_scores
         else:
-            weights = [1.0 / self.config.top_k] * self.config.top_k
+            # Numerically stable softmax over top-k scores
+            max_score = max(selected_raw_scores)
+            exp_scores = [math.exp(s - max_score) for s in selected_raw_scores]
+            sum_exp = sum(exp_scores)
+            if self.config.norm_topk_prob and sum_exp > 0:
+                weights = [s / sum_exp for s in exp_scores]
+            else:
+                weights = [1.0 / self.config.top_k] * self.config.top_k
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 

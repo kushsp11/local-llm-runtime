@@ -175,6 +175,15 @@ class IncrementalDecoder:
         # Build tensor lookup map
         self.tensor_meta = {t.name: t for t in manifest.tensors}
 
+        # Check for selective RoPE disabling (e.g. Flint full-attention layers)
+        no_rope_layers = getattr(cfg, "no_rope_layer_indices", None) or []
+        self.no_rope = self.layer_idx in no_rope_layers
+
+        # Check for learned attention sink logit (e.g. Flint softmax_offset)
+        sink_key_1 = f"model.layers.{self.layer_idx}.self_attn.softmax_offset"
+        sink_key_2 = f"language_model.model.layers.{self.layer_idx}.self_attn.softmax_offset"
+        self.has_softmax_offset = (sink_key_1 in self.tensor_meta or sink_key_2 in self.tensor_meta)
+
         # KV Cache
         self.kv_cache: KVCache | None = None  # initialised on first step
 
@@ -223,11 +232,19 @@ class IncrementalDecoder:
             top_k = self._moe_params["top_k"]
             hidden_dim = (self.head_dim * self.num_heads) if self.head_dim else 64
             intermediate_dim = getattr(cfg, "moe_intermediate_size", 0) or getattr(cfg, "intermediate_size", 128) if cfg else 128
+            scoring_func = (
+                getattr(cfg, "scoring_func", None)
+                or getattr(cfg, "router_score_function", None)
+                or "softmax"
+            )
+            norm_topk_prob = getattr(cfg, "norm_topk_prob", True)
             self.moe_config = MoEConfig(
                 hidden_dim=hidden_dim,
                 intermediate_dim=intermediate_dim,
                 num_experts=num_experts,
                 top_k=top_k,
+                scoring_func=scoring_func,
+                norm_topk_prob=norm_topk_prob,
             )
             self.moe_block = SparseMoEBlock(self.moe_config)
 
@@ -949,10 +966,14 @@ class IncrementalDecoder:
             q_h = mx.fast.rms_norm(q_h, q_norm_w, self.eps)
             k_h = mx.fast.rms_norm(k_h, k_norm_w, self.eps)
 
-        # Apply RoPE at absolute position current_pos
-        q_rot = _rope_mlx(q_h, offset=current_pos, theta=self.theta, traditional=self.rope_traditional, rope_freqs=self.rope_freqs)   # [H_q, 1, D]
-        k_rot = _rope_mlx(k_h, offset=current_pos, theta=self.theta, traditional=self.rope_traditional, rope_freqs=self.rope_freqs)   # [H_kv, 1, D]
-        self.device_op_count += 2  # 2 RoPE ops
+        # Apply RoPE at absolute position current_pos (skip if no_rope layer)
+        if getattr(self, "no_rope", False):
+            q_rot = q_h
+            k_rot = k_h
+        else:
+            q_rot = _rope_mlx(q_h, offset=current_pos, theta=self.theta, traditional=self.rope_traditional, rope_freqs=self.rope_freqs)   # [H_q, 1, D]
+            k_rot = _rope_mlx(k_h, offset=current_pos, theta=self.theta, traditional=self.rope_traditional, rope_freqs=self.rope_freqs)   # [H_kv, 1, D]
+            self.device_op_count += 2  # 2 RoPE ops
 
         # Append K, V to KV cache
         assert self.kv_cache is not None
@@ -961,6 +982,11 @@ class IncrementalDecoder:
         # Scaled dot-product attention via logical page table (M9)
         from llmrt.execution.page_table import paged_attention
         scale = 1.0 / math.sqrt(head_dim)
+
+        softmax_offset = None
+        if getattr(self, "has_softmax_offset", False):
+            sink_buf = self._get_weight_buffer("self_attn.softmax_offset")
+            softmax_offset = sink_buf.device_handle
 
         if self.kv_cache.residency_manager is not None and self.kv_cache.page_table.page_count > 0:
             # Ensure layer residency
@@ -971,6 +997,16 @@ class IncrementalDecoder:
                 scale=scale,
                 backend=backend,
                 use_online_softmax=True,
+                softmax_offset=softmax_offset,
+            )
+        elif self.kv_cache.page_table.page_count > 0 and softmax_offset is not None:
+            ctx_4d = paged_attention(
+                q_rot[None, ...],
+                self.kv_cache.page_table,
+                scale=scale,
+                backend=backend,
+                use_online_softmax=True,
+                softmax_offset=softmax_offset,
             )
         else:
             k_full, v_full = self.kv_cache.get()   # [H_kv, S_total, D]
@@ -1301,9 +1337,13 @@ class IncrementalDecoder:
                 q_h = mx.fast.rms_norm(q_h, q_norm_w, self.eps)
                 k_h = mx.fast.rms_norm(k_h, k_norm_w, self.eps)
 
-            q_rot = _rope_mlx(q_h, offset=current_offset, theta=self.theta, traditional=self.rope_traditional, rope_freqs=self.rope_freqs)
-            k_rot = _rope_mlx(k_h, offset=current_offset, theta=self.theta, traditional=self.rope_traditional, rope_freqs=self.rope_freqs)
-            self.device_op_count += 2
+            if getattr(self, "no_rope", False):
+                q_rot = q_h
+                k_rot = k_h
+            else:
+                q_rot = _rope_mlx(q_h, offset=current_offset, theta=self.theta, traditional=self.rope_traditional, rope_freqs=self.rope_freqs)
+                k_rot = _rope_mlx(k_h, offset=current_offset, theta=self.theta, traditional=self.rope_traditional, rope_freqs=self.rope_freqs)
+                self.device_op_count += 2
 
             # Append rotated K and unrotated V to KV cache / page table
             self.kv_cache.append(k_rot, v_h)
@@ -1311,6 +1351,11 @@ class IncrementalDecoder:
             # Attention over full history up to this chunk
             from llmrt.execution.page_table import paged_attention
             scale = 1.0 / math.sqrt(head_dim)
+
+            softmax_offset = None
+            if getattr(self, "has_softmax_offset", False):
+                sink_buf = self._get_weight_buffer("self_attn.softmax_offset")
+                softmax_offset = sink_buf.device_handle
 
             if self.kv_cache.residency_manager is not None:
                 self.kv_cache.residency_manager.ensure_layer_resident(self.layer_idx)
@@ -1321,6 +1366,7 @@ class IncrementalDecoder:
                 scale=scale,
                 backend=backend,
                 use_online_softmax=False,  # uses chunked causal mask SDPA
+                softmax_offset=softmax_offset,
             )
             ctx = ctx_4d.squeeze(0)  # [H_q, S, D]
             mx.eval(ctx)
@@ -1437,7 +1483,7 @@ class IncrementalDecoder:
                             output_name=f"{pfx}_chunk_mlp_out",
                         )
                         self.device_op_count += 1
-                    except (NotImplementedError, ValueError):
+                    except (NotImplementedError, ValueError, Exception):
                         gate_buf = backend.execute_operation("linear", [normed_mlp, gate_w], output_name=f"{pfx}_chunk_gate")
                         up_buf = backend.execute_operation("linear", [normed_mlp, up_w], output_name=f"{pfx}_chunk_up")
                         silu_gate = backend.execute_operation("silu", [gate_buf], output_name=f"{pfx}_chunk_silu_gate")
