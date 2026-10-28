@@ -321,10 +321,12 @@ class LLMRTEngine:
 
         self.record_activity()
 
-        # Ensure current request thread is bound to MLX default device stream
+        # Ensure current request thread is bound to MLX default device stream and synchronized
         try:
             import mlx.core as mx
             mx.set_default_device(mx.default_device())
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
         except Exception:
             pass
 
@@ -343,7 +345,20 @@ class LLMRTEngine:
             kwargs["top_p"] = getattr(self.config, "top_p", 0.95)
         if "top_k" in sig.parameters:
             kwargs["top_k"] = getattr(self.config, "top_k", 20)
-        return self.model.generate_stream(prompt, **kwargs)
+
+        def _safe_stream_generator():
+            try:
+                for piece in self.model.generate_stream(prompt, **kwargs):
+                    yield piece
+            finally:
+                try:
+                    import mlx.core as mx
+                    if hasattr(mx, "synchronize"):
+                        mx.synchronize()
+                except Exception:
+                    pass
+
+        return _safe_stream_generator()
 
     def generate_sync(
         self,
@@ -686,14 +701,27 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         self.engine.record_activity()
 
+        # Format instruct models with their native chat template if unformatted
+        if hasattr(self.engine, "format_chat_prompt"):
+            if not any(tag in prompt for tag in ("<|im_start|>", "<|user|>", "<|begin_of_text|>", "<start_of_turn>")):
+                prompt = self.engine.format_chat_prompt([{"role": "user", "content": prompt}])
+
         import time
         import mlx.core as mx
+
+        try:
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
+        except Exception:
+            pass
 
         # Optional 1-token warmup to prime computation graph and populate expert cache
         if warmup:
             try:
                 for _ in self.engine.model.generate_stream(prompt=prompt, max_new_tokens=1, use_batched_prefill=True):
                     break
+                if hasattr(mx, "synchronize"):
+                    mx.synchronize()
             except Exception:
                 pass
 
@@ -719,6 +747,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             logger.error("Benchmark failed: %s", err)
             self._send_json_error(500, f"Benchmark failed: {err}")
             return
+        finally:
+            try:
+                if hasattr(mx, "synchronize"):
+                    mx.synchronize()
+            except Exception:
+                pass
 
         if t_first is None:
             t_first = t_end

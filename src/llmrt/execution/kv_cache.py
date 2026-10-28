@@ -331,8 +331,9 @@ class KVCache:
                 block.k_device = mx.concatenate([block.k_device, k_slice], axis=1)
                 block.v_device = mx.concatenate([block.v_device, v_slice], axis=1)
 
-            mx.eval(block.k_device)
-            mx.eval(block.v_device)
+            mx.eval(block.k_device, block.v_device)
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
             block.token_count += chunk_tokens
             block.touch()
 

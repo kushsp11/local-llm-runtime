@@ -414,8 +414,9 @@ class KVBlock:
             dtype = mx.bfloat16 if "bfloat16" in self.dtype_str else (mx.float16 if "16" in self.dtype_str else mx.float32)
             k_arr = mx.array(memoryview(self.k_host), dtype=mx.uint8).view(dtype).reshape(self.num_kv_heads, self.token_count, self.head_dim)
             v_arr = mx.array(memoryview(self.v_host), dtype=mx.uint8).view(dtype).reshape(self.num_kv_heads, self.token_count, self.head_dim)
-            mx.eval(k_arr)
-            mx.eval(v_arr)
+            mx.eval(k_arr, v_arr)
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
             self.k_device = k_arr
             self.v_device = v_arr
         else:
