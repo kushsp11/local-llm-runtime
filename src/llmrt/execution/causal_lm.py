@@ -227,36 +227,62 @@ class CausalLM:
                 buf.device_handle = mlx_arr
                 buf.data = mlx_arr
 
-            # Attach pre-quantized weight if scales and biases exist
+            # Attach pre-quantized weight if scales exist
             if meta.dtype.upper() in ("U32", "UINT32", "U8", "UINT8") and tensor_name.endswith(".weight"):
                 scales_name = tensor_name[:-7] + ".scales"
                 biases_name = tensor_name[:-7] + ".biases"
                 bias_name = tensor_name[:-7] + ".bias"
                 s_meta = self.tensor_meta.get(scales_name)
-                b_meta = self.tensor_meta.get(biases_name) or self.tensor_meta.get(bias_name)
-                if s_meta is not None and b_meta is not None and getattr(buf, "quant_weight", None) is None:
+                b_meta = self.tensor_meta.get(biases_name)
+                add_bias_meta = self.tensor_meta.get(bias_name)
+                if b_meta is None and add_bias_meta is not None:
+                    if s_meta is not None and add_bias_meta.shape == s_meta.shape:
+                        b_meta = add_bias_meta
+                        add_bias_meta = None
+
+                if s_meta is not None and getattr(buf, "quant_weight", None) is None:
                     s_raw = self.memory_manager.get(s_meta)
                     s_arr = TensorMaterializer.to_mlx_array(s_meta, s_raw)
-                    b_raw = self.memory_manager.get(b_meta)
-                    b_arr = TensorMaterializer.to_mlx_array(b_meta, b_raw)
-                    from llmrt.models.quantization import QuantizedWeight
+                    b_arr = None
+                    if b_meta is not None:
+                        b_raw = self.memory_manager.get(b_meta)
+                        b_arr = TensorMaterializer.to_mlx_array(b_meta, b_raw)
+                    add_bias_arr = None
+                    if add_bias_meta is not None:
+                        add_raw = self.memory_manager.get(add_bias_meta)
+                        add_bias_arr = TensorMaterializer.to_mlx_array(add_bias_meta, add_raw)
+
+                    from llmrt.models.quantization import QuantizedWeight, resolve_quantization_meta
                     w_handle = buf.device_handle
                     if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
                         w_handle = w_handle.view(mx.uint32)
-                    mx.eval(w_handle, s_arr, b_arr)
+
+                    eval_arrs = [w_handle, s_arr]
+                    if b_arr is not None:
+                        eval_arrs.append(b_arr)
+                    if add_bias_arr is not None:
+                        eval_arrs.append(add_bias_arr)
+                    mx.eval(*eval_arrs)
                     if hasattr(mx, "synchronize"):
                         mx.synchronize()
-                    in_feat = s_arr.shape[-1] * 64
-                    packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
-                    q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
+
+                    q_group_size, q_bits, q_mode = resolve_quantization_meta(
+                        tensor_name=tensor_name,
+                        meta_shape=meta.shape,
+                        meta_dtype=meta.dtype,
+                        scales_shape=s_meta.shape,
+                        manifest_config=self.manifest.config if self.manifest else None,
+                    )
                     qw = QuantizedWeight(
                         weight=w_handle,
                         scales=s_arr,
                         biases=b_arr,
-                        group_size=64,
+                        group_size=q_group_size,
                         bits=q_bits,
                         shape=meta.shape,
-                        nbytes=buf.size_bytes + s_meta.nbytes + b_meta.nbytes,
+                        nbytes=buf.size_bytes + s_meta.nbytes + (b_meta.nbytes if b_meta else 0),
+                        mode=q_mode,
+                        additive_bias=add_bias_arr,
                     )
                     buf.is_quantized = True
                     buf.quant_weight = qw
@@ -551,7 +577,7 @@ class CausalLM:
         max_new_tokens: int = 16,
         eos_token_id: int | None = None,
         add_bos: bool = True,
-        use_batched_prefill: bool = False,
+        use_batched_prefill: bool = True,
         chunk_size: int | None = None,
         repetition_penalty: float = 1.0,
     ) -> list[int]:
@@ -681,7 +707,7 @@ class CausalLM:
         max_new_tokens: int = 64,
         eos_token_id: int | None = None,
         add_bos: bool = True,
-        use_batched_prefill: bool = False,
+        use_batched_prefill: bool = True,
         chunk_size: int | None = None,
         repetition_penalty: float = 1.0,
         temperature: float = 0.0,

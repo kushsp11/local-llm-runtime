@@ -186,31 +186,41 @@ class ExpertSlice:
                 w_arr = handle.weight
                 if hasattr(w_arr, "dtype") and w_arr.dtype == mx.uint8:
                     w_arr = w_arr.view(mx.uint32)
-                mx.eval(w_arr)
                 scales = handle.scales
-                biases = handle.biases
-                if biases is not None and scales is not None and hasattr(biases, "shape") and hasattr(scales, "shape"):
+                biases = getattr(handle, "biases", None)
+                mode = getattr(handle, "mode", "affine")
+                if mode == "mxfp4":
+                    biases = None
+                elif biases is not None and scales is not None and hasattr(biases, "shape") and hasattr(scales, "shape"):
                     if biases.shape != scales.shape:
                         if biases.ndim == 1 and biases.shape[0] == scales.shape[0]:
                             biases = mx.broadcast_to(biases[:, None], scales.shape)
                         else:
                             biases = None
-                return mx.quantized_matmul(
+                kwargs: dict[str, Any] = {
+                    "group_size": getattr(handle, "group_size", 64),
+                    "bits": getattr(handle, "bits", 4),
+                }
+                if mode:
+                    kwargs["mode"] = mode
+                res = mx.quantized_matmul(
                     inp,
                     w_arr,
                     scales=scales,
                     biases=biases,
                     transpose=True,
-                    group_size=handle.group_size,
-                    bits=handle.bits,
+                    **kwargs,
                 )
+                add_b = getattr(handle, "additive_bias", None)
+                if add_b is not None:
+                    res = res + add_b
+                return res
             return mx.matmul(inp, handle.T)
 
         g = _proj(x, self.gate_proj)
         u = _proj(x, self.up_proj)
         h = (g * mx.sigmoid(g)) * u
         out = _proj(h, self.down_proj)
-        mx.eval(out)
         return out
 
 
@@ -248,6 +258,26 @@ class SparseMoEBlock:
         (combined_output, routing_decision)
         """
         import mlx.core as mx
+
+        # Handle batched multi-token chunk prefill (route each token individually to its own top-k experts)
+        if hasattr(x, "ndim") and x.ndim == 2 and x.shape[0] > 1:
+            seq_len = x.shape[0]
+            token_outs = []
+            last_dec = None
+            for i in range(seq_len):
+                xi = x[i : i + 1, :]
+                decision = self.router.route(xi, gate_weight)
+                accum_out = None
+                for expert_idx, weight in zip(decision.selected_experts, decision.weights):
+                    expert_slice: ExpertSlice = expert_fetcher(expert_idx)
+                    expert_out = expert_slice.compute(xi)
+                    weighted_out = expert_out * weight
+                    accum_out = weighted_out if accum_out is None else accum_out + weighted_out
+                token_outs.append(accum_out)
+                last_dec = decision
+            combined = mx.concatenate(token_outs, axis=0)
+            mx.eval(combined)
+            return combined, last_dec
 
         # 1. Evaluate Router
         decision = self.router.route(x, gate_weight)

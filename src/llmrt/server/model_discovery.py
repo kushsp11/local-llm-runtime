@@ -15,14 +15,34 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+CUSTOM_SEARCH_DIRS: set[str] = set()
+
+
+def register_custom_model_dir(dir_path: str | Path) -> None:
+    """Register an additional custom directory to search for models."""
+    p = Path(dir_path).expanduser().resolve()
+    if p.exists() and p.is_dir():
+        CUSTOM_SEARCH_DIRS.add(str(p))
+
+
 def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[dict[str, Any]]:
     """Scan candidate directories and return catalog of available models."""
+    import os
     if search_dirs is None:
         candidates = [
             Path.home() / ".lmstudio" / "models",
             Path("models"),
             Path.cwd() / "models",
         ]
+        # Environment variable support
+        env_dirs = os.environ.get("LLMRT_MODELS_PATH", "")
+        if env_dirs:
+            for d in env_dirs.split(":"):
+                if d.strip():
+                    candidates.append(Path(d.strip()).expanduser())
+        # Custom registered directories
+        for c_dir in CUSTOM_SEARCH_DIRS:
+            candidates.append(Path(c_dir))
     else:
         candidates = [Path(p) for p in search_dirs]
 
@@ -34,18 +54,25 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
             continue
 
         # Look for model directories containing config.json or safetensors/gguf
-        # Traverse up to 3 levels deep (e.g. ~/.lmstudio/models/publisher/model_name)
         for path in base_dir.glob("**"):
             if not path.is_dir():
+                continue
+
+            # Skip internal Hugging Face cache and lock directories
+            if any(part in ("snapshots", "blobs", ".locks", ".cache") for part in path.parts):
                 continue
 
             # Check if this directory looks like a model root
             has_config = (path / "config.json").exists()
             has_tok = (path / "tokenizer.json").exists()
-            safetensors_files = list(path.glob("*.safetensors"))
+            safetensors_files = [f for f in path.glob("*.safetensors") if not f.name.endswith(".partial")]
             gguf_files = list(path.glob("*.gguf"))
 
-            if (has_config and (safetensors_files or (path / "model.safetensors.index.json").exists())) or gguf_files:
+            # Require actual weight files present on disk (safetensors or gguf)
+            if not safetensors_files and not gguf_files:
+                continue
+
+            if (has_config and safetensors_files) or gguf_files:
                 abs_str = str(path.resolve())
                 if abs_str in seen_paths:
                     continue

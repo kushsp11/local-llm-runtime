@@ -40,7 +40,7 @@ class ServerConfig:
     port: int = 8000
     model_path: str = "models/SmolLM2-135M"
     device_capacity_bytes: int = 1024 * 1024 * 1024  # 1.0 GB
-    kv_budget_bytes: int | None = 64 * 1024 * 1024   # 64 MB
+    kv_budget_bytes: int | None = 256 * 1024 * 1024   # 256 MB
     execution_mode: str = "segmented"
     quantize_weights: bool = False
     quant_bits: int = 4
@@ -66,6 +66,9 @@ class LLMRTEngine:
         self.config = config
         self._lock = threading.Lock()
         self.model_name = config.model_path
+        self.pin_model: bool = False
+        self.idle_ttl_minutes: int = 0
+        self.last_activity_time: float = time.time()
 
         if model is not None:
             self.model = model
@@ -107,6 +110,20 @@ class LLMRTEngine:
                 except Exception:
                     pass
                 logger.info("Model unloaded. 0 MB VRAM used.")
+
+    def record_activity(self) -> None:
+        """Mark the model as recently active."""
+        self.last_activity_time = time.time()
+
+    def check_idle_ttl(self) -> bool:
+        """Check if model has exceeded idle timeout, unloading it if necessary."""
+        if not self.pin_model and self.idle_ttl_minutes > 0 and self.model is not None:
+            idle_sec = time.time() - self.last_activity_time
+            if idle_sec >= self.idle_ttl_minutes * 60:
+                logger.info("Auto-unloading idle model %s after %d minutes of inactivity", self.model_name, self.idle_ttl_minutes)
+                self.unload_model()
+                return True
+        return False
 
     def switch_model(self, new_config: ServerConfig) -> None:
         """Dynamically switch or reload the model and hardware configuration under thread lock."""
@@ -249,6 +266,8 @@ class LLMRTEngine:
         if self.model is None:
             raise RuntimeError("No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
 
+        self.record_activity()
+
         # Ensure current request thread is bound to MLX default device stream
         try:
             import mlx.core as mx
@@ -259,7 +278,7 @@ class LLMRTEngine:
         import inspect
         kwargs: dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
-            "use_batched_prefill": False,
+            "use_batched_prefill": True,
         }
         sig = inspect.signature(self.model.generate_stream)
         if "repetition_penalty" in sig.parameters:
@@ -386,11 +405,17 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._handle_models()
         elif parsed_path == "/api/models":
             self._handle_api_models()
+        elif parsed_path == "/api/telemetry":
+            self._handle_api_telemetry()
+        elif parsed_path == "/api/hf/recommended":
+            self._handle_api_hf_recommended()
+        elif parsed_path == "/api/hf/status":
+            self._handle_api_hf_status()
         else:
             self._send_json_error(404, f"Unknown endpoint '{self.path}'")
 
     def do_POST(self) -> None:
-        """Route POST requests: /v1/chat/completions, /v1/completions, /v1/messages, /api/models/load."""
+        """Route POST requests: /v1/chat/completions, /v1/completions, /v1/messages, /api/models/load, /api/benchmark/run, /api/hf/download."""
         try:
             import mlx.core as mx
             mx.set_default_device(mx.default_device())
@@ -418,6 +443,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._handle_api_load_model()
         elif parsed_path == "/api/models/unload":
             self._handle_api_unload_model()
+        elif parsed_path == "/api/benchmark/run":
+            self._handle_api_benchmark_run()
+        elif parsed_path == "/api/hf/download":
+            self._handle_api_hf_download()
+        elif parsed_path == "/api/hf/cancel":
+            self._handle_api_hf_cancel()
         else:
             self._send_json_error(404, f"Unknown endpoint '{self.path}'")
 
@@ -465,7 +496,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         model_path = body.get("model_path") or self.engine.config.model_path
         budget_gb = float(body.get("budget_gb", 2.0))
-        kv_budget_mb = float(body.get("kv_budget_mb", 4.0))
+        kv_budget_mb = float(body.get("kv_budget_mb", 256.0))
         rep_pen = float(body.get("repetition_penalty", 1.15))
         mode = body.get("mode", "adaptive")
 
@@ -499,6 +530,9 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+        pin_model = bool(body.get("pin_model", False))
+        idle_ttl_minutes = int(body.get("idle_ttl_minutes", 0))
+
         new_config = dataclasses.replace(
             self.engine.config,
             model_path=model_path,
@@ -510,11 +544,16 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         )
         try:
             self.engine.switch_model(new_config)
+            self.engine.pin_model = pin_model
+            self.engine.idle_ttl_minutes = idle_ttl_minutes
+            self.engine.record_activity()
             self._send_json_response(200, {
                 "status": "ok",
                 "message": f"Successfully loaded {Path(model_path).name} ({budget_gb:.1f} GB RAM limit)",
                 "model": Path(model_path).name,
                 "is_loaded": True,
+                "pin_model": pin_model,
+                "idle_ttl_minutes": idle_ttl_minutes,
             })
         except Exception as e:
             logger.error("Failed to load model %s: %s", model_path, e)
@@ -529,9 +568,183 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 "message": "Model unloaded. GPU & Mac RAM completely freed.",
                 "is_loaded": False,
             })
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         except Exception as e:
             logger.error("Failed to unload model: %s", e)
-            self._send_json_error(500, f"Failed to unload model: {e}")
+            try:
+                self._send_json_error(500, f"Failed to unload model: {e}")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _handle_api_telemetry(self) -> None:
+        """Return live telemetry on active model, RAM, KV cache residency, and Apple Silicon GPU."""
+        import mlx.core as mx
+        from llmrt.server.web_ui import get_system_ram_gb
+
+        self.engine.check_idle_ttl()
+
+        is_loaded = self.engine.model is not None
+        active_bytes = mx.get_active_memory()
+        peak_bytes = mx.get_peak_memory()
+        sys_ram = get_system_ram_gb()
+
+        kv_info = {
+            "budget_mb": (self.engine.config.kv_budget_bytes or 0) / (1024 ** 2),
+            "resident_mb": 0.0,
+            "paged_mb": 0.0,
+            "hit_rate_pct": 100.0,
+        }
+
+        if is_loaded and hasattr(self.engine.model, "memory_stats"):
+            try:
+                ms = self.engine.model.memory_stats()
+                kv_resident = ms.get("kv_resident_bytes", 0)
+                kv_info["resident_mb"] = round(kv_resident / (1024 ** 2), 1)
+                kv_pending_evict = ms.get("kv_pending_evict_bytes", 0)
+                kv_info["paged_mb"] = round(kv_pending_evict / (1024 ** 2), 1)
+            except Exception:
+                pass
+
+        self._send_json_response(200, {
+            "is_loaded": is_loaded,
+            "model_name": Path(self.engine.model_name).name if is_loaded and self.engine.model_name else None,
+            "active_ram_gb": round(active_bytes / (1024 ** 3), 2),
+            "peak_ram_gb": round(peak_bytes / (1024 ** 3), 2),
+            "system_ram_gb": sys_ram,
+            "ram_pct": round((active_bytes / (sys_ram * (1024 ** 3))) * 100, 1) if sys_ram > 0 else 0.0,
+            "budget_gb": round(self.engine.config.device_capacity_bytes / (1024 ** 3), 2),
+            "mode": self.engine.config.execution_mode,
+            "kv_cache": kv_info,
+            "pin_model": getattr(self.engine, "pin_model", False),
+            "idle_ttl_minutes": getattr(self.engine, "idle_ttl_minutes", 0),
+        })
+
+    def _handle_api_benchmark_run(self) -> None:
+        """Run an inference benchmark measuring TTFT, prefill speed, decode speed, and peak memory."""
+        if self.engine.model is None:
+            self._send_json_error(400, "No model is currently loaded in memory. Please select and load a model in the UI first.")
+            return
+
+        body = self._read_json_body() or {}
+        prompt = body.get("prompt", "Explain the concept of quantum computing in simple terms with two everyday analogies.")
+        max_tokens = int(body.get("max_tokens", 80))
+        warmup = bool(body.get("warmup", True))
+
+        self.engine.record_activity()
+
+        import time
+        import mlx.core as mx
+
+        # Optional 1-token warmup to prime computation graph and populate expert cache
+        if warmup:
+            try:
+                for _ in self.engine.model.generate_stream(prompt=prompt, max_new_tokens=1, use_batched_prefill=True):
+                    break
+            except Exception:
+                pass
+
+        t_start = time.perf_counter()
+        t_first = None
+        generated_tokens = []
+        token_count = 0
+
+        try:
+            rep_pen = getattr(self.engine.config, "repetition_penalty", 1.15) or 1.15
+            for piece in self.engine.model.generate_stream(
+                prompt=prompt,
+                max_new_tokens=max_tokens,
+                use_batched_prefill=True,
+                repetition_penalty=rep_pen,
+            ):
+                if t_first is None:
+                    t_first = time.perf_counter()
+                generated_tokens.append(piece)
+                token_count += 1
+            t_end = time.perf_counter()
+        except Exception as err:
+            logger.error("Benchmark failed: %s", err)
+            self._send_json_error(500, f"Benchmark failed: {err}")
+            return
+
+        if t_first is None:
+            t_first = t_end
+
+        ttft_ms = (t_first - t_start) * 1000.0
+        prompt_tokens = len(prompt.split())
+        if hasattr(self.engine.model, "tokenizer") and self.engine.model.tokenizer:
+            try:
+                prompt_tokens = len(self.engine.model.tokenizer.encode(prompt, add_bos=False))
+            except Exception:
+                pass
+
+        prefill_duration = max(0.0001, t_first - t_start)
+        prefill_tok_s = prompt_tokens / prefill_duration
+        decode_duration = max(0.0001, t_end - t_first)
+        decode_tok_s = (token_count - 1) / decode_duration if token_count > 1 else token_count / decode_duration
+        total_duration = t_end - t_start
+
+        active_mem = mx.get_active_memory()
+        peak_mem = mx.get_peak_memory()
+
+        output_text = "".join(generated_tokens)
+        preview_text = output_text[:400] + ("..." if len(output_text) > 400 else "")
+
+        self._send_json_response(200, {
+            "status": "ok",
+            "model_name": Path(self.engine.model_name).name if self.engine.model_name else "Unknown",
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": token_count,
+            "ttft_ms": round(ttft_ms, 1),
+            "prefill_tok_s": round(prefill_tok_s, 1),
+            "decode_tok_s": round(decode_tok_s, 1),
+            "total_duration_s": round(total_duration, 2),
+            "active_memory_gb": round(active_mem / (1024 ** 3), 2),
+            "peak_memory_gb": round(peak_mem / (1024 ** 3), 2),
+            "mode": self.engine.config.execution_mode,
+            "budget_gb": round(self.engine.config.device_capacity_bytes / (1024 ** 3), 2),
+            "sample_output": preview_text,
+        })
+
+    def _handle_api_hf_recommended(self) -> None:
+        """Return curated compatible Hugging Face models catalog."""
+        from llmrt.models.hf_downloader import RECOMMENDED_MODELS
+        self._send_json_response(200, {"models": RECOMMENDED_MODELS})
+
+    def _handle_api_hf_status(self) -> None:
+        """Return active Hugging Face download progress and telemetry."""
+        from llmrt.models.hf_downloader import HFDownloadManager
+        self._send_json_response(200, HFDownloadManager.get_instance().get_status())
+
+    def _handle_api_hf_download(self) -> None:
+        """Trigger background download of a Hugging Face repository."""
+        from llmrt.models.hf_downloader import HFDownloadManager
+        body = self._read_json_body()
+        if not body:
+            return
+        repo_id = str(body.get("repo_id", "")).strip()
+        custom_dest = str(body.get("dest_dir", body.get("custom_dest", ""))).strip() or None
+        if not repo_id:
+            self._send_json_error(400, "Missing 'repo_id' in request body.")
+            return
+
+        if custom_dest:
+            from pathlib import Path
+            from llmrt.server.model_discovery import register_custom_model_dir
+            target_p = Path(custom_dest).expanduser().resolve()
+            register_custom_model_dir(target_p)
+            register_custom_model_dir(target_p.parent)
+
+        mgr = HFDownloadManager.get_instance()
+        res = mgr.start_download(repo_id, custom_dest=custom_dest)
+        status_code = 200 if res.get("status") == "ok" else 400
+        self._send_json_response(status_code, res)
+
+    def _handle_api_hf_cancel(self) -> None:
+        """Cancel ongoing Hugging Face download."""
+        from llmrt.models.hf_downloader import HFDownloadManager
+        res = HFDownloadManager.get_instance().cancel_download()
+        self._send_json_response(200, res)
 
     def _handle_health(self) -> None:
         """Return runtime health status and hardware profile."""
@@ -1019,17 +1232,20 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         """Send formatted JSON response with standard and custom headers."""
-        body_bytes = json.dumps(payload, indent=2).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body_bytes)))
-        self._send_cors_headers()
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body_bytes)
-        self.wfile.flush()
+        try:
+            body_bytes = json.dumps(payload, indent=2).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body_bytes)))
+            self._send_cors_headers()
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body_bytes)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _send_json_error(self, status: int, message: str) -> None:
         """Send standard OpenAI error payload."""
@@ -1041,19 +1257,28 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 "code": status,
             }
         }
-        self._send_json_response(status, payload)
+        try:
+            self._send_json_response(status, payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _write_sse_event(self, data_obj: dict[str, Any]) -> None:
         """Send an SSE data event."""
-        payload_str = f"data: {json.dumps(data_obj)}\n\n"
-        self.wfile.write(payload_str.encode("utf-8"))
-        self.wfile.flush()
+        try:
+            payload_str = f"data: {json.dumps(data_obj)}\n\n"
+            self.wfile.write(payload_str.encode("utf-8"))
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _write_sse_raw(self, raw_data: str) -> None:
         """Send raw SSE string (e.g. data: [DONE])."""
-        payload_str = f"data: {raw_data}\n\n"
-        self.wfile.write(payload_str.encode("utf-8"))
-        self.wfile.flush()
+        try:
+            payload_str = f"data: {raw_data}\n\n"
+            self.wfile.write(payload_str.encode("utf-8"))
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 def create_server(
@@ -1066,6 +1291,12 @@ def create_server(
 
     class ReusableThreadingServer(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
+
+        def handle_error(self, request, client_address):
+            exc_type, exc_val, _ = sys.exc_info()
+            if exc_type in (BrokenPipeError, ConnectionResetError):
+                return
+            super().handle_error(request, client_address)
 
     class BoundHandler(OpenAIHTTPRequestHandler):
         pass

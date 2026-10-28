@@ -35,6 +35,8 @@ class QuantizedWeight:
     shape: tuple[int, ...] = ()
     nbytes: int = 0
     original_dtype: str = "F16"
+    mode: str = "affine"
+    additive_bias: Any = None
 
     @property
     def compression_ratio(self) -> float:
@@ -120,6 +122,67 @@ def dequantize_weight(qw: QuantizedWeight) -> Any:
     return reconstructed
 
 
+def resolve_quantization_meta(
+    tensor_name: str,
+    meta_shape: Sequence[int],
+    meta_dtype: str,
+    scales_shape: Sequence[int] | None = None,
+    manifest_config: Any = None,
+) -> tuple[int, int, str]:
+    """Resolve (group_size, bits, mode) for a quantized weight tensor.
+
+    Uses manifest config quantization settings if available, otherwise infers
+    from tensor dimensions.
+    """
+    quant_cfg: dict[str, Any] = {}
+    if manifest_config is not None:
+        extra = getattr(manifest_config, "extra", {}) or {}
+        quant_cfg = (
+            getattr(manifest_config, "quantization", None)
+            or extra.get("quantization")
+            or extra.get("quantization_config")
+            or {}
+        )
+        if not isinstance(quant_cfg, dict):
+            quant_cfg = {}
+
+    module_name = tensor_name[:-7] if tensor_name.endswith(".weight") else tensor_name
+    t_cfg = quant_cfg.get(module_name, {})
+    if not isinstance(t_cfg, dict):
+        t_cfg = {}
+
+    group_size = t_cfg.get("group_size") or quant_cfg.get("group_size")
+    bits = t_cfg.get("bits") or quant_cfg.get("bits")
+    mode = t_cfg.get("mode") or quant_cfg.get("mode") or "affine"
+
+    if group_size is not None and bits is not None:
+        return int(group_size), int(bits), str(mode)
+
+    # If group_size is known but bits is not
+    if group_size is not None and scales_shape:
+        in_feat = scales_shape[-1] * int(group_size)
+        packed_bytes = meta_shape[-1] * (4 if "32" in meta_dtype.upper() else 1)
+        bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else 4
+        return int(group_size), int(bits), str(mode)
+
+    # If bits is known but group_size is not
+    if bits is not None and scales_shape:
+        in_feat = meta_shape[-1] * (32 // int(bits))
+        group_size = in_feat // scales_shape[-1] if scales_shape[-1] > 0 else 64
+        return int(group_size), int(bits), str(mode)
+
+    # Fallback default
+    group_size = 64
+    if scales_shape:
+        in_feat = scales_shape[-1] * int(group_size)
+        packed_bytes = meta_shape[-1] * (4 if "32" in meta_dtype.upper() else 1)
+        bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else 4
+    else:
+        bits = 4
+
+    return int(group_size), int(bits), str(mode)
+
+
 def quantized_linear(x: Any, qw: QuantizedWeight) -> Any:
     """Perform direct hardware-accelerated linear projection Y = X @ W.T without dequantization.
 
@@ -127,14 +190,28 @@ def quantized_linear(x: Any, qw: QuantizedWeight) -> Any:
     """
     import mlx.core as mx
 
+    kwargs: dict[str, Any] = {
+        "group_size": qw.group_size,
+        "bits": qw.bits,
+    }
+    mode = getattr(qw, "mode", "affine")
+    if mode:
+        kwargs["mode"] = mode
+
+    biases = qw.biases
+    if mode == "mxfp4":
+        biases = None
+
     out = mx.quantized_matmul(
         x,
         qw.weight,
         scales=qw.scales,
-        biases=qw.biases,
+        biases=biases,
         transpose=True,
-        group_size=qw.group_size,
-        bits=qw.bits,
+        **kwargs,
     )
+    add_bias = getattr(qw, "additive_bias", None)
+    if add_bias is not None:
+        out = out + add_bias
     mx.eval(out)
     return out

@@ -64,11 +64,22 @@ def _rope_mlx(
     import mlx.core as mx
     H, S, D = x.shape
     if rope_freqs is not None:
-        out = mx.fast.rope(x, D, traditional=traditional, base=None, scale=1.0, offset=offset, freqs=rope_freqs)
+        try:
+            out = mx.fast.rope(x, D, traditional=traditional, base=None, scale=1.0, offset=offset, freqs=rope_freqs)
+            mx.eval(out)
+            return out
+        except RuntimeError as e:
+            if "Stream" in str(e):
+                # Ensure freqs is evaluated in current thread stream
+                mx.eval(rope_freqs)
+                out = mx.fast.rope(x, D, traditional=traditional, base=None, scale=1.0, offset=offset, freqs=rope_freqs)
+                mx.eval(out)
+                return out
+            raise
     else:
         out = mx.fast.rope(x, D, traditional=traditional, base=theta, scale=1.0, offset=offset)
-    mx.eval(out)
-    return out
+        mx.eval(out)
+        return out
 
 
 def _rope_cpu(x: list, offset: int, theta: float = 10000.0) -> list:
@@ -280,14 +291,21 @@ class IncrementalDecoder:
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
                         s_slice = g_qw.scales[e_idx]
-                        b_slice = g_qw.biases[e_idx]
-                        eval_arrays.extend([w_slice, s_slice, b_slice])
+                        b_slice = g_qw.biases[e_idx] if g_qw.biases is not None else None
+                        add_b = g_qw.additive_bias[e_idx] if getattr(g_qw, "additive_bias", None) is not None else None
+                        eval_arrays.extend([w_slice, s_slice])
+                        if b_slice is not None:
+                            eval_arrays.append(b_slice)
+                        if add_b is not None:
+                            eval_arrays.append(add_b)
                         e_gw = QuantizedWeight(
                             weight=w_slice,
                             scales=s_slice,
                             biases=b_slice,
                             group_size=g_qw.group_size,
                             bits=g_qw.bits,
+                            mode=getattr(g_qw, "mode", "affine"),
+                            additive_bias=add_b,
                         )
                     else:
                         e_gw = gw_h[e_idx]
@@ -298,14 +316,21 @@ class IncrementalDecoder:
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
                         s_slice = u_qw.scales[e_idx]
-                        b_slice = u_qw.biases[e_idx]
-                        eval_arrays.extend([w_slice, s_slice, b_slice])
+                        b_slice = u_qw.biases[e_idx] if u_qw.biases is not None else None
+                        add_b = u_qw.additive_bias[e_idx] if getattr(u_qw, "additive_bias", None) is not None else None
+                        eval_arrays.extend([w_slice, s_slice])
+                        if b_slice is not None:
+                            eval_arrays.append(b_slice)
+                        if add_b is not None:
+                            eval_arrays.append(add_b)
                         e_uw = QuantizedWeight(
                             weight=w_slice,
                             scales=s_slice,
                             biases=b_slice,
                             group_size=u_qw.group_size,
                             bits=u_qw.bits,
+                            mode=getattr(u_qw, "mode", "affine"),
+                            additive_bias=add_b,
                         )
                     else:
                         e_uw = uw_h[e_idx]
@@ -316,23 +341,25 @@ class IncrementalDecoder:
                         if hasattr(w_slice, "dtype") and w_slice.dtype == mx.uint8:
                             w_slice = w_slice.view(mx.uint32)
                         s_slice = d_qw.scales[e_idx]
-                        b_slice = d_qw.biases[e_idx]
-                        eval_arrays.extend([w_slice, s_slice, b_slice])
+                        b_slice = d_qw.biases[e_idx] if d_qw.biases is not None else None
+                        add_b = d_qw.additive_bias[e_idx] if getattr(d_qw, "additive_bias", None) is not None else None
+                        eval_arrays.extend([w_slice, s_slice])
+                        if b_slice is not None:
+                            eval_arrays.append(b_slice)
+                        if add_b is not None:
+                            eval_arrays.append(add_b)
                         e_dw = QuantizedWeight(
                             weight=w_slice,
                             scales=s_slice,
                             biases=b_slice,
                             group_size=d_qw.group_size,
                             bits=d_qw.bits,
+                            mode=getattr(d_qw, "mode", "affine"),
+                            additive_bias=add_b,
                         )
                     else:
                         e_dw = dw_h[e_idx]
                         eval_arrays.append(e_dw)
-
-                    if eval_arrays:
-                        mx.eval(*eval_arrays)
-                        if hasattr(mx, "synchronize"):
-                            mx.synchronize()
 
                     return ExpertSlice(
                         expert_idx=e_idx,
@@ -358,7 +385,8 @@ class IncrementalDecoder:
                 )
 
             slice_bytes = max(1, 3 * hidden_dim * intermediate_dim * 2)
-            cache_capacity = max(1024 * 1024, slice_bytes * top_k * 2)
+            # Retain all expert slices in cache to avoid re-slicing and cache thrashing across tokens
+            cache_capacity = max(1024 * 1024 * 1024, slice_bytes * num_experts * 2)
             self.expert_cache = MoEExpertCache(
                 capacity_bytes=cache_capacity,
                 config=self.moe_config,
@@ -412,36 +440,62 @@ class IncrementalDecoder:
                 buf.device_handle = mlx_arr
                 buf.data = mlx_arr
 
-            # Attach pre-quantized weight if scales and biases exist
+            # Attach pre-quantized weight if scales exist
             if meta.dtype.upper() in ("U32", "UINT32", "U8", "UINT8") and tensor_name.endswith(".weight"):
                 scales_name = tensor_name[:-7] + ".scales"
                 biases_name = tensor_name[:-7] + ".biases"
                 bias_name = tensor_name[:-7] + ".bias"
                 s_meta = self.tensor_meta.get(scales_name)
-                b_meta = self.tensor_meta.get(biases_name) or self.tensor_meta.get(bias_name)
-                if s_meta is not None and b_meta is not None and getattr(buf, "quant_weight", None) is None:
+                b_meta = self.tensor_meta.get(biases_name)
+                add_bias_meta = self.tensor_meta.get(bias_name)
+                if b_meta is None and add_bias_meta is not None:
+                    if s_meta is not None and add_bias_meta.shape == s_meta.shape:
+                        b_meta = add_bias_meta
+                        add_bias_meta = None
+
+                if s_meta is not None and getattr(buf, "quant_weight", None) is None:
                     s_raw = self.memory_manager.get(s_meta)
                     s_arr = TensorMaterializer.to_mlx_array(s_meta, s_raw)
-                    b_raw = self.memory_manager.get(b_meta)
-                    b_arr = TensorMaterializer.to_mlx_array(b_meta, b_raw)
-                    from llmrt.models.quantization import QuantizedWeight
+                    b_arr = None
+                    if b_meta is not None:
+                        b_raw = self.memory_manager.get(b_meta)
+                        b_arr = TensorMaterializer.to_mlx_array(b_meta, b_raw)
+                    add_bias_arr = None
+                    if add_bias_meta is not None:
+                        add_raw = self.memory_manager.get(add_bias_meta)
+                        add_bias_arr = TensorMaterializer.to_mlx_array(add_bias_meta, add_raw)
+
+                    from llmrt.models.quantization import QuantizedWeight, resolve_quantization_meta
                     w_handle = buf.device_handle
                     if hasattr(w_handle, "dtype") and w_handle.dtype == mx.uint8:
                         w_handle = w_handle.view(mx.uint32)
-                    mx.eval(w_handle, s_arr, b_arr)
+
+                    eval_arrs = [w_handle, s_arr]
+                    if b_arr is not None:
+                        eval_arrs.append(b_arr)
+                    if add_bias_arr is not None:
+                        eval_arrs.append(add_bias_arr)
+                    mx.eval(*eval_arrs)
                     if hasattr(mx, "synchronize"):
                         mx.synchronize()
-                    in_feat = s_arr.shape[-1] * 64
-                    packed_bytes = meta.shape[-1] * (4 if "32" in meta.dtype.upper() else 1)
-                    q_bits = int(round((packed_bytes * 8) / in_feat)) if in_feat > 0 else (4 if "32" in meta.dtype else 8)
+
+                    q_group_size, q_bits, q_mode = resolve_quantization_meta(
+                        tensor_name=tensor_name,
+                        meta_shape=meta.shape,
+                        meta_dtype=meta.dtype,
+                        scales_shape=s_meta.shape,
+                        manifest_config=self.manifest.config if self.manifest else None,
+                    )
                     qw = QuantizedWeight(
                         weight=w_handle,
                         scales=s_arr,
                         biases=b_arr,
-                        group_size=64,
+                        group_size=q_group_size,
                         bits=q_bits,
                         shape=meta.shape,
-                        nbytes=buf.size_bytes + s_meta.nbytes + b_meta.nbytes,
+                        nbytes=buf.size_bytes + s_meta.nbytes + (b_meta.nbytes if b_meta else 0),
+                        mode=q_mode,
+                        additive_bias=add_bias_arr,
                     )
                     buf.is_quantized = True
                     buf.quant_weight = qw

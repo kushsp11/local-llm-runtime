@@ -205,10 +205,14 @@ def main() -> None:
     ui_cmd.add_argument("--infinite-stream", action="store_true", default=True, help="Enable StreamingLLM attention sinks")
     ui_cmd.add_argument("--sink-tokens", type=int, default=4, help="Number of attention sink tokens")
     ui_cmd.add_argument("--window-size", type=int, default=2048, help="Sliding window size in tokens")
-    ui_cmd.add_argument("--repetition-penalty", type=float, default=1.15, help="Repetition penalty factor")
-    ui_cmd.add_argument("--api-key", type=str, default=None, help="Optional API key for Bearer auth")
     ui_cmd.add_argument("--autoload", action="store_true", default=False, help="Auto-load model immediately on launch instead of waiting for UI Load button")
     ui_cmd.add_argument("--no-open", dest="open_browser", action="store_false", default=True, help="Do not open browser automatically")
+    ui_cmd.add_argument("--repetition-penalty", type=float, default=1.15, help="Repetition penalty factor")
+    ui_cmd.add_argument("--api-key", type=str, default=None, help="Optional API key for Bearer auth")
+
+    pull_cmd = sub.add_parser("pull", help="Download compatible model from Hugging Face Hub")
+    pull_cmd.add_argument("repo_id", type=str, help="Hugging Face repo ID (e.g. mlx-community/Llama-3.2-3B-Instruct-4bit)")
+    pull_cmd.add_argument("--dest", type=Path, default=None, help="Custom destination directory")
 
     args = parser.parse_args()
 
@@ -454,4 +458,24 @@ def main() -> None:
         )
         open_browser = getattr(args, "open_browser", False) if args.command == "ui" else False
         run_server(cfg, open_browser=open_browser)
+
+    elif args.command == "pull":
+        from llmrt.models.hf_downloader import HFDownloadManager, DEFAULT_ALLOW_PATTERNS
+        from huggingface_hub import snapshot_download
+
+        print(f"📦 Downloading {args.repo_id} from Hugging Face Hub...")
+        dest = HFDownloadManager.resolve_destination(args.repo_id, args.dest)
+        print(f"📁 Destination: {dest}")
+        snapshot_download(
+            repo_id=args.repo_id,
+            local_dir=dest,
+            allow_patterns=DEFAULT_ALLOW_PATTERNS,
+            max_workers=4,
+        )
+        print(f"\n✅ Successfully downloaded {args.repo_id} to {dest}")
+        try:
+            from llmrt.models.hf_resolver import HFModelResolver
+            HFModelResolver.resolve(dest)
+        except Exception:
+            pass
 

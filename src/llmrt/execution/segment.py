@@ -54,7 +54,11 @@ def compute_llama_rope_freqs(
             high_freq_factor - low_freq_factor
         )
         smooth_freqs = freqs / ((1.0 - smooth_factors) / factor + smooth_factors)
-        return mx.where(is_medium_freq, smooth_freqs, freqs)
+        out = mx.where(is_medium_freq, smooth_freqs, freqs)
+        mx.eval(out)
+        if hasattr(mx, "synchronize"):
+            mx.synchronize()
+        return out
     return None
 
 
