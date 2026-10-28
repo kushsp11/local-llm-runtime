@@ -496,6 +496,11 @@ def get_web_ui_html() -> str:
       color: #f87171;
       font-weight: 600;
     }
+    .meta-tag.ssm {
+      background: rgba(168, 85, 247, 0.2);
+      color: #c084fc;
+      font-weight: 600;
+    }
 
     /* Pinned Action Bar at Bottom of Sidebar */
     .sidebar-actions-panel {
@@ -1933,9 +1938,10 @@ for chunk in stream:
           card.onclick = () => selectModel(m.path, card);
 
           const moeTag = m.is_moe ? '<span class="meta-tag moe">MoE</span>' : '';
+          const ssmTag = m.has_linear_attn ? '<span class="meta-tag ssm">⚡ Hybrid SSM</span>' : '';
           const residentTag = isResident ? '<span class="meta-tag resident">🟢 Active in RAM</span>' : '';
           const unsupportedTag = (m.is_supported === false)
-            ? `<span class="meta-tag unsupported" title="${m.unsupported_reason || ''}">⚠️ ${m.format === 'gguf' ? 'GGUF' : 'Hybrid Linear Attn'} (Unsupported)</span>`
+            ? `<span class="meta-tag unsupported" title="${m.unsupported_reason || ''}">⚠️ ${m.format === 'gguf' ? 'GGUF (Unsupported)' : 'Unsupported'}</span>`
             : '';
 
           card.innerHTML = `
@@ -1946,6 +1952,7 @@ for chunk in stream:
               <span class="meta-tag">${m.size_gb} GB</span>
               <span class="meta-tag">${m.format}</span>
               ${moeTag}
+              ${ssmTag}
               ${unsupportedTag}
               ${residentTag}
             </div>

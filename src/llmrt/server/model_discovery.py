@@ -133,6 +133,7 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
 
                 # Check architecture compatibility
                 has_linear_attn = False
+                is_mlx_supported_hybrid = False
                 if has_config:
                     try:
                         with open(path / "config.json", "r", encoding="utf-8") as f:
@@ -141,6 +142,10 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
                             ltypes = text_cfg.get("layer_types", cfg.get("layer_types", []))
                             if any("linear" in str(lt).lower() for lt in ltypes):
                                 has_linear_attn = True
+                            arch_str = str(arch).lower()
+                            mtype_str = str(text_cfg.get("model_type", cfg.get("model_type", ""))).lower()
+                            if any(k in arch_str or k in mtype_str for k in ("qwen3_5", "qwen3_6", "qwen3_8", "mamba", "recurrent_gemma", "rwkv")):
+                                is_mlx_supported_hybrid = True
                     except Exception:
                         pass
 
@@ -149,7 +154,7 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
                 if fmt == "gguf":
                     is_supported = False
                     unsupported_reason = "GGUF binary format (.gguf) is not supported by the Safetensors MLX engine. Please use Safetensors or MLX-quantized format."
-                elif has_linear_attn:
+                elif has_linear_attn and not is_mlx_supported_hybrid:
                     is_supported = False
                     unsupported_reason = "Hybrid Linear Attention (linear_attn / SSM) layers are not supported by the Transformer engine."
 
@@ -169,6 +174,7 @@ def discover_local_models(search_dirs: list[str | Path] | None = None) -> list[d
                     "num_experts": num_experts,
                     "active_experts": active_experts,
                     "has_tokenizer": has_tok,
+                    "has_linear_attn": has_linear_attn,
                     "is_supported": is_supported,
                     "unsupported_reason": unsupported_reason,
                 })

@@ -93,21 +93,50 @@ class LLMRTEngine:
             logger.info("Server initialized in IDLE mode. No model loaded into memory until requested.")
         else:
             logger.info("Loading model for HTTP server: %s", config.model_path)
-            self.model = CausalLM.from_pretrained(
-                config.model_path,
-                device_capacity_bytes=config.device_capacity_bytes,
-                kv_budget_bytes=config.kv_budget_bytes,
-                backend_mode="runtime_mlx",
-                execution_mode=config.execution_mode,
-                enable_prefetch=True,
-                prefetch_lookahead=1,
-                quantize_weights=config.quantize_weights,
-                quant_bits=config.quant_bits,
-                quant_group_size=config.quant_group_size,
-                enable_attention_sink=config.enable_attention_sink,
-                sink_tokens=config.sink_tokens,
-                sliding_window_size=config.sliding_window_size,
-            )
+            if self._is_mlx_adapter_model(config.model_path):
+                from llmrt.execution.mlx_adapter import MLXModelAdapter
+                self.model = MLXModelAdapter.from_pretrained(config.model_path)
+            else:
+                self.model = CausalLM.from_pretrained(
+                    config.model_path,
+                    device_capacity_bytes=config.device_capacity_bytes,
+                    kv_budget_bytes=config.kv_budget_bytes,
+                    backend_mode="runtime_mlx",
+                    execution_mode=config.execution_mode,
+                    enable_prefetch=True,
+                    prefetch_lookahead=1,
+                    quantize_weights=config.quantize_weights,
+                    quant_bits=config.quant_bits,
+                    quant_group_size=config.quant_group_size,
+                    enable_attention_sink=config.enable_attention_sink,
+                    sink_tokens=config.sink_tokens,
+                    sliding_window_size=config.sliding_window_size,
+                )
+
+    @staticmethod
+    def _is_mlx_adapter_model(model_path: str | Path) -> bool:
+        """Check if model uses hybrid linear attention or SSM requiring MLXModelAdapter."""
+        p = Path(model_path)
+        cfg_file = p / "config.json"
+        if not cfg_file.exists():
+            return False
+        try:
+            import json
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                c = json.load(f)
+                text_cfg = c.get("text_config", {})
+                ltypes = text_cfg.get("layer_types", c.get("layer_types", []))
+                if any("linear" in str(lt).lower() for lt in ltypes):
+                    return True
+                m_type = str(text_cfg.get("model_type", c.get("model_type", ""))).lower()
+                if any(k in m_type for k in ("qwen3_5", "qwen3_6", "qwen3_8", "mamba", "recurrent_gemma", "rwkv")):
+                    return True
+                archs = [str(a).lower() for a in c.get("architectures", [])]
+                if any(any(k in a for k in ("qwen3_5", "qwen3_6", "qwen3_8", "mamba")) for a in archs):
+                    return True
+        except Exception:
+            pass
+        return False
 
     def unload_model(self) -> None:
         """Completely evict active model from RAM and purge Apple Silicon Metal GPU cache."""
@@ -208,21 +237,25 @@ class LLMRTEngine:
                 logger.debug("HFModelResolver resolution skipped: %s", e)
                 self.model_profile = None
 
-            self.model = CausalLM.from_pretrained(
-                new_config.model_path,
-                device_capacity_bytes=new_config.device_capacity_bytes,
-                kv_budget_bytes=new_config.kv_budget_bytes,
-                backend_mode="runtime_mlx",
-                execution_mode=new_config.execution_mode,
-                enable_prefetch=True,
-                prefetch_lookahead=1,
-                quantize_weights=new_config.quantize_weights,
-                quant_bits=new_config.quant_bits,
-                quant_group_size=new_config.quant_group_size,
-                enable_attention_sink=new_config.enable_attention_sink,
-                sink_tokens=new_config.sink_tokens,
-                sliding_window_size=new_config.sliding_window_size,
-            )
+            if self._is_mlx_adapter_model(new_config.model_path):
+                from llmrt.execution.mlx_adapter import MLXModelAdapter
+                self.model = MLXModelAdapter.from_pretrained(new_config.model_path)
+            else:
+                self.model = CausalLM.from_pretrained(
+                    new_config.model_path,
+                    device_capacity_bytes=new_config.device_capacity_bytes,
+                    kv_budget_bytes=new_config.kv_budget_bytes,
+                    backend_mode="runtime_mlx",
+                    execution_mode=new_config.execution_mode,
+                    enable_prefetch=True,
+                    prefetch_lookahead=1,
+                    quantize_weights=new_config.quantize_weights,
+                    quant_bits=new_config.quant_bits,
+                    quant_group_size=new_config.quant_group_size,
+                    enable_attention_sink=new_config.enable_attention_sink,
+                    sink_tokens=new_config.sink_tokens,
+                    sliding_window_size=new_config.sliding_window_size,
+                )
 
     def get_telemetry(self, elapsed: float = 0.0, tokens: int = 0) -> dict[str, Any]:
         """Extract current systems and scheduling telemetry."""
@@ -590,11 +623,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                     text_cfg = c.get("text_config", {})
                     ltypes = text_cfg.get("layer_types", c.get("layer_types", []))
                     if any("linear" in str(lt).lower() for lt in ltypes):
-                        self._send_json_error(
-                            400,
-                            f"Cannot load model '{p.name}': Model uses hybrid Linear Attention (linear_attn / SSM), which is not supported by the Transformer execution engine. Please select a standard Transformer or MoE model (e.g. Qwen3-Coder-30B, Flint-int4, GPT-OSS, or Llama)."
-                        )
-                        return
+                        if not self.engine._is_mlx_adapter_model(p):
+                            self._send_json_error(
+                                400,
+                                f"Cannot load model '{p.name}': Model uses unsupported hybrid Linear Attention."
+                            )
+                            return
             except Exception:
                 pass
 
