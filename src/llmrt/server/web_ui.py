@@ -502,6 +502,56 @@ def get_web_ui_html() -> str:
       font-weight: 600;
     }
 
+    /* Collapsible Thought Process Box (Reasoning Models) */
+    .thought-box {
+      margin: 8px 0 12px 0;
+      border-radius: 8px;
+      background: rgba(30, 41, 59, 0.55);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      overflow: hidden;
+      font-size: 0.82rem;
+    }
+    .thought-box summary {
+      padding: 7px 12px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: #94a3b8;
+      cursor: pointer;
+      background: rgba(15, 23, 42, 0.5);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      user-select: none;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .thought-box summary:hover {
+      background: rgba(30, 41, 59, 0.8);
+      color: #cbd5e1;
+    }
+    .thought-box .thought-content {
+      padding: 10px 14px;
+      color: #94a3b8;
+      line-height: 1.55;
+      border-top: 1px solid rgba(148, 163, 184, 0.15);
+      background: rgba(15, 23, 42, 0.35);
+      white-space: pre-wrap;
+      max-height: 220px;
+      overflow-y: auto;
+      font-family: inherit;
+    }
+    .thought-box summary .thinking-dot {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #a855f7;
+      animation: pulse-dot 1.2s infinite ease-in-out;
+    }
+    @keyframes pulse-dot {
+      0%, 100% { transform: scale(0.8); opacity: 0.5; }
+      50% { transform: scale(1.3); opacity: 1; }
+    }
+
     /* Pinned Action Bar at Bottom of Sidebar */
     .sidebar-actions-panel {
       flex-shrink: 0;
@@ -1058,6 +1108,7 @@ def get_web_ui_html() -> str:
                 <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('speed')">⚡ Quick Speed (50 tokens)</button>
                 <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('coding')">💻 Python Coding (100 tokens)</button>
                 <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('longqa')">📚 Long Context QA (200 tokens)</button>
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('reasoning')">🧠 Deep Reasoning (500 tokens)</button>
               </div>
             </div>
 
@@ -1069,12 +1120,18 @@ def get_web_ui_html() -> str:
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
               <div style="display: flex; align-items: center; gap: 12px;">
                 <label style="font-size: 0.76rem; color: var(--text-muted);">Max Tokens: <span id="bench-tokens-val" style="color: #f8fafc; font-weight: 600;">80</span></label>
-                <input type="range" id="bench-max-tokens" min="20" max="300" step="10" value="80" oninput="document.getElementById('bench-tokens-val').innerText = this.value" style="width: 140px;">
+                <input type="range" id="bench-max-tokens" min="20" max="500" step="10" value="80" oninput="document.getElementById('bench-tokens-val').innerText = this.value" style="width: 140px;">
               </div>
-              <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-muted); cursor: pointer;">
-                <input type="checkbox" id="bench-warmup-toggle" checked style="accent-color: var(--accent);">
-                <span>Graph Warmup Run</span>
-              </label>
+              <div style="display: flex; align-items: center; gap: 14px;">
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-muted); cursor: pointer;" title="Skip reasoning chain and generate direct answer">
+                  <input type="checkbox" id="bench-skip-think" style="accent-color: var(--accent);">
+                  <span>Skip Thinking</span>
+                </label>
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-muted); cursor: pointer;">
+                  <input type="checkbox" id="bench-warmup-toggle" checked style="accent-color: var(--accent);">
+                  <span>Graph Warmup</span>
+                </label>
+              </div>
               <button id="bench-run-btn" class="btn-primary" style="padding: 9px 20px; font-size: 0.84rem;" onclick="runBenchmark()">
                 🚀 Run Benchmark
               </button>
@@ -1422,6 +1479,10 @@ for chunk in stream:
         promptInput.value = 'Compare and contrast Microservices architecture with Monolithic systems across three core dimensions: latency, deployment complexity, and fault isolation.';
         tokensSlider.value = 200;
         tokensVal.innerText = '200';
+      } else if (preset === 'reasoning') {
+        promptInput.value = 'Compare and contrast Microservices architecture with Monolithic systems across three core dimensions: latency, deployment complexity, and fault isolation. Provide clear takeaways.';
+        tokensSlider.value = 500;
+        tokensVal.innerText = '500';
       }
     }
 
@@ -1445,10 +1506,11 @@ for chunk in stream:
       if (outputText) outputText.innerText = 'Generating tokens & measuring Metal GPU throughput...';
 
       try {
+        const skipThinking = document.getElementById('bench-skip-think')?.checked || false;
         const res = await fetch('/api/benchmark/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt, max_tokens: maxTokens, warmup })
+          body: JSON.stringify({ prompt, max_tokens: maxTokens, warmup, skip_thinking: skipThinking })
         });
         const data = await res.json();
         if (!res.ok || data.status !== 'ok') {
@@ -1461,7 +1523,37 @@ for chunk in stream:
         document.getElementById('bench-stat-decode').innerHTML = `${data.decode_tok_s.toFixed(1)} <span style="font-size: 0.9rem; font-weight: 500;">tok/s</span>`;
         document.getElementById('bench-stat-mem').innerHTML = `${data.peak_memory_gb.toFixed(2)} <span style="font-size: 0.9rem; font-weight: 500;">GB</span>`;
 
-        if (outputText) outputText.innerText = data.sample_output || '(Empty output)';
+        if (outputText) {
+          const rawOutput = data.sample_output || '';
+          if (rawOutput.includes('<think>')) {
+            const closedMatch = rawOutput.match(/<think>([\\s\\S]*?)<\\/think>([\\s\\S]*)/i);
+            if (closedMatch) {
+              const thoughts = closedMatch[1].trim();
+              const answer = closedMatch[2].trim();
+              outputText.innerHTML = `
+                <details class="thought-box">
+                  <summary>💭 Thought Process (Click to view)</summary>
+                  <div class="thought-content">${escapeHtml(thoughts)}</div>
+                </details>
+                <div style="margin-top: 6px;">${escapeHtml(answer || '(No answer text generated after thinking)')}</div>
+              `;
+            } else {
+              const openMatch = rawOutput.match(/<think>([\\s\\S]*)/i);
+              const thoughts = openMatch ? openMatch[1].trim() : rawOutput;
+              outputText.innerHTML = `
+                <details class="thought-box" open>
+                  <summary>💭 Thinking (hit max tokens before completion)</summary>
+                  <div class="thought-content">${escapeHtml(thoughts)}</div>
+                </details>
+                <div style="font-size: 0.74rem; color: #c084fc; margin-top: 6px;">
+                  💡 Reasoning model reached token limit during thought process. Use <strong>Deep Reasoning (500 tokens)</strong> or toggle <strong>Skip Thinking</strong> for immediate answers.
+                </div>
+              `;
+            }
+          } else {
+            outputText.innerText = rawOutput || '(Empty output)';
+          }
+        }
 
         // Add to history
         benchmarkHistory.unshift({
@@ -2257,12 +2349,17 @@ for chunk in stream:
     }
 
     // Markdown Formatter (Headers, bold, code blocks, lists)
-    function formatMarkdown(text) {
-      if (!text) return '';
-      let html = text
+    function escapeHtml(str) {
+      if (!str) return '';
+      return str
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
+    }
+
+    function renderMarkdownBody(str) {
+      if (!str) return '';
+      let html = escapeHtml(str);
 
       // Code blocks ```lang ... ```
       html = html.replace(/```([a-zA-Z0-9_-]*)\\n([\\s\\S]*?)```/g, (match, lang, code) => {
@@ -2279,6 +2376,31 @@ for chunk in stream:
       // Paragraph newlines
       html = html.replace(/\\n/g, '<br>');
       return html;
+    }
+
+    function formatMarkdown(text) {
+      if (!text) return '';
+
+      // Check for <think> reasoning tags
+      const hasClosedThink = /<think>([\\s\\S]*?)<\\/think>/i.test(text);
+      const hasUnclosedThink = /<think>([\\s\\S]*)$/i.test(text);
+
+      if (hasClosedThink) {
+        return text.replace(/<think>([\\s\\S]*?)<\\/think>/gi, (match, thoughts) => {
+          const cleanThoughts = escapeHtml(thoughts.trim());
+          return `<details class="thought-box"><summary>💭 Thought Process (Click to expand)</summary><div class="thought-content">${cleanThoughts}</div></details>`;
+        }).replace(/([\\s\\S]*)/, (m) => {
+          const parts = m.split(/(<details[\\s\\S]*?<\\/details>)/g);
+          return parts.map(p => p.startsWith('<details') ? p : renderMarkdownBody(p)).join('');
+        });
+      } else if (hasUnclosedThink) {
+        return text.replace(/<think>([\\s\\S]*)$/gi, (match, thoughts) => {
+          const cleanThoughts = escapeHtml(thoughts.trim());
+          return `<details class="thought-box" open><summary><span class="thinking-dot"></span> 💭 Thinking...</summary><div class="thought-content">${cleanThoughts}</div></details>`;
+        });
+      }
+
+      return renderMarkdownBody(text);
     }
 
     // Init on load

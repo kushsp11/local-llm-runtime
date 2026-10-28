@@ -426,12 +426,14 @@ class CausalLM:
                 last_row = arr
 
             if repetition_penalty != 1.0 and history:
-                # Check up to 256 past tokens to suppress repetitive loops
-                seen = set(history[-256:]) if len(history) > 256 else set(history)
-                for tid in seen:
-                    if 0 <= tid < last_row.shape[0]:
-                        val = float(last_row[tid])
-                        last_row[tid] = val / repetition_penalty if val > 0 else val * repetition_penalty
+                # Vectorized repetition penalty across recent tokens
+                recent_history = list(set(history[-256:] if len(history) > 256 else history))
+                valid_tids = [tid for tid in recent_history if 0 <= tid < last_row.shape[0]]
+                if valid_tids:
+                    tids_arr = mx.array(valid_tids, dtype=mx.int32)
+                    vals = last_row[tids_arr]
+                    penalized = mx.where(vals > 0, vals / repetition_penalty, vals * repetition_penalty)
+                    last_row[tids_arr] = penalized
 
             if temperature > 0.0:
                 scaled_logits = last_row / temperature

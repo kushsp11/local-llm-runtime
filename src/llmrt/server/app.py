@@ -52,6 +52,9 @@ class ServerConfig:
     sink_tokens: int = 4
     sliding_window_size: int | None = 2048
     repetition_penalty: float = 1.15
+    temperature: float = 0.7
+    top_p: float = 0.95
+    top_k: int = 20
     lazy_load: bool = False
 
 
@@ -282,7 +285,7 @@ class LLMRTEngine:
             "speculative": bool(self.config.speculative),
         }
 
-    def format_chat_prompt(self, messages: list[dict[str, str]]) -> str:
+    def format_chat_prompt(self, messages: list[dict[str, str]], skip_thinking: bool = False) -> str:
         """Format OpenAI chat messages into appropriate model prompt text."""
         formatted_messages = list(messages)
         if not any(m.get("role") == "system" for m in formatted_messages):
@@ -292,7 +295,7 @@ class LLMRTEngine:
 
         # 0. Flint format
         if "flint" in m_lower:
-            prompt = "<|begin_of_text|>"
+            prompt = ""
             for m in messages:
                 role = m.get("role", "user")
                 content = m.get("content", "")
@@ -305,6 +308,8 @@ class LLMRTEngine:
                 elif role == "assistant":
                     prompt += f"<|assistant|>{content}"
             prompt += "<|assistant|>"
+            if skip_thinking:
+                prompt += "<think>\n\n</think>\n\n"
             return prompt
 
         # 1. Llama-3 format
@@ -334,6 +339,8 @@ class LLMRTEngine:
             content = m.get("content", "")
             prompt += f"<|im_start|>{role}\n{content}<|im_end|>\n"
         prompt += "<|im_start|>assistant\n"
+        if skip_thinking:
+            prompt += "<think>\n\n</think>\n\n"
         return prompt
 
     def count_tokens(self, text: str) -> int:
@@ -733,12 +740,13 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         max_tokens = int(body.get("max_tokens", 80))
         warmup = bool(body.get("warmup", True))
 
+        skip_thinking = bool(body.get("skip_thinking", False))
         self.engine.record_activity()
 
         # Format instruct models with their native chat template if unformatted
         if hasattr(self.engine, "format_chat_prompt"):
             if not any(tag in prompt for tag in ("<|im_start|>", "<|user|>", "<|begin_of_text|>", "<start_of_turn>")):
-                prompt = self.engine.format_chat_prompt([{"role": "user", "content": prompt}])
+                prompt = self.engine.format_chat_prompt([{"role": "user", "content": prompt}], skip_thinking=skip_thinking)
 
         import time
         import mlx.core as mx
@@ -766,12 +774,26 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             rep_pen = getattr(self.engine.config, "repetition_penalty", 1.15) or 1.15
-            for piece in self.engine.model.generate_stream(
-                prompt=prompt,
-                max_new_tokens=max_tokens,
-                use_batched_prefill=True,
-                repetition_penalty=rep_pen,
-            ):
+            temp = getattr(self.engine.config, "temperature", 0.7)
+            top_p = getattr(self.engine.config, "top_p", 0.95)
+            top_k = getattr(self.engine.config, "top_k", 20)
+
+            gen_kwargs = {
+                "prompt": prompt,
+                "max_new_tokens": max_tokens,
+                "use_batched_prefill": True,
+                "repetition_penalty": rep_pen,
+            }
+            import inspect
+            sig = inspect.signature(self.engine.model.generate_stream)
+            if "temperature" in sig.parameters:
+                gen_kwargs["temperature"] = temp if temp is not None else 0.7
+            if "top_p" in sig.parameters:
+                gen_kwargs["top_p"] = top_p if top_p is not None else 0.95
+            if "top_k" in sig.parameters:
+                gen_kwargs["top_k"] = top_k if top_k is not None else 20
+
+            for piece in self.engine.model.generate_stream(**gen_kwargs):
                 if t_first is None:
                     t_first = time.perf_counter()
                 generated_tokens.append(piece)
