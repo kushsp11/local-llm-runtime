@@ -1021,6 +1021,42 @@ class CausalLM:
             "lifecycle_summary": lifecycle_summary,
         }
 
+    def close(self) -> None:
+        """Release all model weights, KV caches, decoders, and underlying device/file stores."""
+        if hasattr(self, "multi_layer_decoder") and self.multi_layer_decoder:
+            ps = getattr(self.multi_layer_decoder, "pipeline_scheduler", None)
+            if ps is not None:
+                try:
+                    ps.close()
+                except Exception:
+                    pass
+            for dec in getattr(self.multi_layer_decoder, "_decoders", []):
+                if hasattr(dec, "expert_cache") and dec.expert_cache:
+                    try:
+                        dec.expert_cache.clear()
+                    except Exception:
+                        pass
+                if hasattr(dec, "kv_cache") and dec.kv_cache:
+                    try:
+                        dec.kv_cache.reset()
+                    except Exception:
+                        pass
+        if hasattr(self, "memory_manager") and self.memory_manager:
+            dev = getattr(self.memory_manager, "device", None)
+            if dev is not None:
+                try:
+                    if hasattr(dev, "cache") and dev.cache:
+                        dev.cache.clear()
+                    dev.close()
+                except Exception:
+                    pass
+            store = getattr(self.memory_manager, "store", None)
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+
     @classmethod
     def from_pretrained(
         cls,

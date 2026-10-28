@@ -70,6 +70,22 @@ class LLMRTEngine:
         self.idle_ttl_minutes: int = 0
         self.last_activity_time: float = time.time()
 
+        if config.device_capacity_bytes > 0:
+            try:
+                import mlx.core as mx
+                lim = int(config.device_capacity_bytes)
+                if hasattr(mx, "set_memory_limit"):
+                    mx.set_memory_limit(lim)
+                elif hasattr(mx.metal, "set_memory_limit"):
+                    mx.metal.set_memory_limit(lim)
+                c_lim = max(256 * 1024 * 1024, min(2 * 1024 * 1024 * 1024, int(lim * 0.10)))
+                if hasattr(mx, "set_cache_limit"):
+                    mx.set_cache_limit(c_lim)
+                elif hasattr(mx.metal, "set_cache_limit"):
+                    mx.metal.set_cache_limit(c_lim)
+            except Exception:
+                pass
+
         if model is not None:
             self.model = model
         elif config.lazy_load:
@@ -98,18 +114,30 @@ class LLMRTEngine:
         with self._lock:
             if self.model is not None:
                 logger.info("Unloading model: %s", self.model_name)
+                if hasattr(self.model, "close"):
+                    try:
+                        self.model.close()
+                    except Exception:
+                        pass
                 self.model = None
-                import gc
+            self.model_name = None
+
+            import gc
+            for _ in range(3):
                 gc.collect()
-                try:
-                    import mlx.core as mx
-                    if hasattr(mx, "clear_cache"):
-                        mx.clear_cache()
-                    elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
-                        mx.metal.clear_cache()
-                except Exception:
-                    pass
-                logger.info("Model unloaded. 0 MB VRAM used.")
+            try:
+                import mlx.core as mx
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+                elif hasattr(mx.metal, "clear_cache"):
+                    mx.metal.clear_cache()
+                if hasattr(mx, "reset_peak_memory"):
+                    mx.reset_peak_memory()
+                elif hasattr(mx.metal, "reset_peak_memory"):
+                    mx.metal.reset_peak_memory()
+            except Exception:
+                pass
+            logger.info("Model unloaded. 0 MB VRAM used.")
 
     def record_activity(self) -> None:
         """Mark the model as recently active."""
@@ -128,15 +156,40 @@ class LLMRTEngine:
     def switch_model(self, new_config: ServerConfig) -> None:
         """Dynamically switch or reload the model and hardware configuration under thread lock."""
         with self._lock:
+            if self.model is not None:
+                if hasattr(self.model, "close"):
+                    try:
+                        self.model.close()
+                    except Exception:
+                        pass
+                self.model = None
+
             import gc
-            self.model = None
-            gc.collect()
+            for _ in range(3):
+                gc.collect()
             try:
                 import mlx.core as mx
                 if hasattr(mx, "clear_cache"):
                     mx.clear_cache()
-                elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+                elif hasattr(mx.metal, "clear_cache"):
                     mx.metal.clear_cache()
+                if hasattr(mx, "reset_peak_memory"):
+                    mx.reset_peak_memory()
+                elif hasattr(mx.metal, "reset_peak_memory"):
+                    mx.metal.reset_peak_memory()
+
+                # Enforce Metal allocation budget and cache ceiling
+                if new_config.device_capacity_bytes > 0:
+                    lim = int(new_config.device_capacity_bytes)
+                    if hasattr(mx, "set_memory_limit"):
+                        mx.set_memory_limit(lim)
+                    elif hasattr(mx.metal, "set_memory_limit"):
+                        mx.metal.set_memory_limit(lim)
+                    c_lim = max(256 * 1024 * 1024, min(2 * 1024 * 1024 * 1024, int(lim * 0.10)))
+                    if hasattr(mx, "set_cache_limit"):
+                        mx.set_cache_limit(c_lim)
+                    elif hasattr(mx.metal, "set_cache_limit"):
+                        mx.metal.set_cache_limit(c_lim)
             except Exception:
                 pass
 

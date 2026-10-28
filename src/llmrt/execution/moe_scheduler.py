@@ -84,6 +84,14 @@ class MoEExpertCache:
         with self._lock:
             return self._used_bytes
 
+    def clear(self) -> None:
+        """Evict all cached expert slices and reset memory usage."""
+        with self._lock:
+            self._resident.clear()
+            self._last_used.clear()
+            self._pinned.clear()
+            self._used_bytes = 0
+
     def get_expert(self, layer_idx: int, expert_idx: int) -> ExpertSlice:
         """Fetch expert slice into device cache, evicting cold experts if budget is exceeded."""
         key = (layer_idx, expert_idx)
