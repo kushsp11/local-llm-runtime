@@ -1042,6 +1042,24 @@ def get_web_ui_html() -> str:
 
         <!-- Input Bar -->
         <div class="chat-input-bar">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-color); cursor: pointer; user-select: none;">
+                <input type="checkbox" id="chat-thinking-toggle" checked style="accent-color: #8b5cf6;">
+                <span>🧠 Thinking / Reasoning Mode</span>
+              </label>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span style="font-size: 0.72rem; color: var(--text-muted);">Max Tokens:</span>
+              <select id="chat-max-tokens" style="font-size: 0.72rem; padding: 2px 6px; background: rgba(0,0,0,0.3); color: var(--text-color); border: 1px solid var(--card-border); border-radius: 4px;">
+                <option value="256">256 (Fast)</option>
+                <option value="512">512</option>
+                <option value="1024" selected>1024 (Recommended)</option>
+                <option value="2048">2048 (Deep Reasoning)</option>
+                <option value="4096">4096 (Maximum)</option>
+              </select>
+            </div>
+          </div>
           <div class="input-box-wrapper">
             <textarea
               id="chat-input"
@@ -2266,6 +2284,10 @@ for chunk in stream:
         }
       }
 
+      const thinkingToggle = document.getElementById('chat-thinking-toggle');
+      const skipThinking = thinkingToggle ? !thinkingToggle.checked : false;
+      const maxTokens = parseInt(document.getElementById('chat-max-tokens')?.value || '1024');
+
       try {
         const res = await fetch('/v1/chat/completions', {
           method: 'POST',
@@ -2273,7 +2295,8 @@ for chunk in stream:
           body: JSON.stringify({
             messages: chatHistory,
             stream: true,
-            max_tokens: 512,
+            max_tokens: maxTokens,
+            skip_thinking: skipThinking,
             repetition_penalty: parseFloat(document.getElementById('rep-penalty').value)
           })
         });
@@ -2312,7 +2335,7 @@ for chunk in stream:
         }
 
         // Final atomic render on completion
-        assistantBubble.innerHTML = formatMarkdown(accumulated);
+        assistantBubble.innerHTML = formatMarkdown(accumulated, true);
         scrollToBottom(true);
 
         const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
@@ -2340,7 +2363,7 @@ for chunk in stream:
 
       const bubbleDiv = document.createElement('div');
       bubbleDiv.className = 'bubble';
-      bubbleDiv.innerHTML = formatMarkdown(content);
+      bubbleDiv.innerHTML = formatMarkdown(content, true);
 
       msgDiv.appendChild(bubbleDiv);
       messagesEl.appendChild(msgDiv);
@@ -2378,7 +2401,7 @@ for chunk in stream:
       return html;
     }
 
-    function formatMarkdown(text) {
+    function formatMarkdown(text, isDone = false) {
       if (!text) return '';
 
       // Check for <think> reasoning tags
@@ -2394,6 +2417,15 @@ for chunk in stream:
           return parts.map(p => p.startsWith('<details') ? p : renderMarkdownBody(p)).join('');
         });
       } else if (hasUnclosedThink) {
+        if (isDone) {
+          return text.replace(/<think>([\\s\\S]*)$/gi, (match, thoughts) => {
+            const cleanThoughts = escapeHtml(thoughts.trim());
+            return `<details class="thought-box" open><summary>💭 Thought Process (Token limit reached)</summary><div class="thought-content">${cleanThoughts}</div></details>
+            <div style="margin-top: 10px; padding: 10px 14px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 8px; font-size: 0.8rem; color: #fbbf24;">
+              ⚠️ <strong>Token limit reached during model reasoning.</strong> The model was still thinking before formulating its answer. Select <strong>2048</strong> or <strong>4096 Max Tokens</strong> above, or uncheck <strong>🧠 Thinking Mode</strong> for direct responses.
+            </div>`;
+          });
+        }
         return text.replace(/<think>([\\s\\S]*)$/gi, (match, thoughts) => {
           const cleanThoughts = escapeHtml(thoughts.trim());
           return `<details class="thought-box" open><summary><span class="thinking-dot"></span> 💭 Thinking...</summary><div class="thought-content">${cleanThoughts}</div></details>`;

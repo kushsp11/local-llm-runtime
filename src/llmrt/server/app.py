@@ -296,7 +296,7 @@ class LLMRTEngine:
         # 0. Flint format
         if "flint" in m_lower:
             prompt = ""
-            for m in messages:
+            for m in formatted_messages:
                 role = m.get("role", "user")
                 content = m.get("content", "")
                 if role == "system":
@@ -950,15 +950,16 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         stream = bool(body.get("stream", False))
-        max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 64)
+        max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
         rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+        skip_thinking = bool(body.get("skip_thinking", False))
         speculative_req = body.get("speculative", None)
         if speculative_req is None:
             h_spec = self.headers.get("x-llmrt-speculative", "").lower()
             if h_spec in ("true", "1", "yes"):
                 speculative_req = True
 
-        prompt = self.engine.format_chat_prompt(messages)
+        prompt = self.engine.format_chat_prompt(messages, skip_thinking=skip_thinking)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 

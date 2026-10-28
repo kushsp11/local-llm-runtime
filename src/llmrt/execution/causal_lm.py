@@ -642,7 +642,10 @@ class CausalLM:
                 stop_set.update(cfg_eos_ids)
 
         if self.tokenizer is not None and eos_token_id is None:
-            for eos_str in ("<|endoftext|>", "<|end_of_text|>", "<|im_end|>", "<|eot_id|>", "</s>"):
+            for eos_str in (
+                "<|endoftext|>", "<|end_of_text|>", "<|im_end|>", "<|eot_id|>", "</s>",
+                "<|user|>", "<|observation|>", "<|developer|>"
+            ):
                 try:
                     tok_ids = self.tokenizer.encode(eos_str, add_bos=False)
                     if len(tok_ids) == 1:
@@ -748,7 +751,10 @@ class CausalLM:
                 stop_set.update(cfg_eos_ids)
 
         if self.tokenizer is not None and eos_token_id is None:
-            for eos_str in ("<|endoftext|>", "<|end_of_text|>", "<|im_end|>", "<|eot_id|>", "</s>"):
+            for eos_str in (
+                "<|endoftext|>", "<|end_of_text|>", "<|im_end|>", "<|eot_id|>", "</s>",
+                "<|user|>", "<|observation|>", "<|developer|>"
+            ):
                 try:
                     tok_ids = self.tokenizer.encode(eos_str, add_bos=False)
                     if len(tok_ids) == 1:
