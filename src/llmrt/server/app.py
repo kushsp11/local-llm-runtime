@@ -287,11 +287,30 @@ class LLMRTEngine:
 
     def format_chat_prompt(self, messages: list[dict[str, str]], skip_thinking: bool = False) -> str:
         """Format OpenAI chat messages into appropriate model prompt text."""
+        # 1. Prefer native tokenizer chat template if available
+        if (
+            self.model is not None
+            and hasattr(self.model, "tokenizer")
+            and getattr(self.model.tokenizer, "chat_template", None)
+            and hasattr(self.model.tokenizer, "apply_chat_template")
+        ):
+            try:
+                prompt = self.model.tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                )
+                if prompt:
+                    m_lower = (self.model_name or "").lower()
+                    if skip_thinking and any(k in m_lower for k in ("r1", "qwq", "reasoning")):
+                        prompt += "<think>\n\n</think>\n\n"
+                    return prompt
+            except Exception as e:
+                logger.debug("apply_chat_template failed, using fallback: %s", e)
+
         formatted_messages = list(messages)
         if not any(m.get("role") == "system" for m in formatted_messages):
             formatted_messages.insert(0, {"role": "system", "content": "You are a helpful assistant."})
 
-        m_lower = self.model_name.lower()
+        m_lower = (self.model_name or "").lower()
 
         # 0. Flint format
         if "flint" in m_lower:
@@ -308,8 +327,6 @@ class LLMRTEngine:
                 elif role == "assistant":
                     prompt += f"<|assistant|>{content}"
             prompt += "<|assistant|>"
-            if skip_thinking:
-                prompt += "<think>\n\n</think>\n\n"
             return prompt
 
         # 1. Llama-3 format
@@ -339,7 +356,7 @@ class LLMRTEngine:
             content = m.get("content", "")
             prompt += f"<|im_start|>{role}\n{content}<|im_end|>\n"
         prompt += "<|im_start|>assistant\n"
-        if skip_thinking:
+        if skip_thinking and any(k in m_lower for k in ("r1", "qwq", "reasoning")):
             prompt += "<think>\n\n</think>\n\n"
         return prompt
 
