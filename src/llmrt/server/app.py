@@ -480,6 +480,8 @@ class LLMRTEngine:
                 gen = self._call_generate_stream(prompt, max_new_tokens, rep_pen)
 
             for chunk in gen:
+                if not chunk:
+                    continue
                 if any(eos_tag in chunk for eos_tag in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>")):
                     break
                 token_count += 1
@@ -1131,7 +1133,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
         def send_anthropic_event(event_type: str, data_dict: dict[str, Any]) -> None:
-            msg = f"event: {event_type}\ndata: {json.dumps(data_dict)}\n\n"
+            msg = f"event: {event_type}\ndata: {json.dumps(data_dict, ensure_ascii=False)}\n\n"
             self.wfile.write(msg.encode("utf-8"))
             self.wfile.flush()
 
@@ -1231,6 +1233,8 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 prompt, max_new_tokens=max_tokens, speculative=speculative, repetition_penalty=repetition_penalty
             )
             for chunk_text in gen:
+                if not chunk_text:
+                    continue
                 chunk_obj = {
                     "id": req_id,
                     "object": "chat.completion.chunk",
@@ -1394,7 +1398,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         """Send formatted JSON response with standard and custom headers."""
         try:
-            body_bytes = json.dumps(payload, indent=2).encode("utf-8")
+            body_bytes = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body_bytes)))
@@ -1426,7 +1430,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     def _write_sse_event(self, data_obj: dict[str, Any]) -> None:
         """Send an SSE data event."""
         try:
-            payload_str = f"data: {json.dumps(data_obj)}\n\n"
+            payload_str = f"data: {json.dumps(data_obj, ensure_ascii=False)}\n\n"
             self.wfile.write(payload_str.encode("utf-8"))
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

@@ -23,6 +23,7 @@ from llmrt.memory.manager import MemoryManager
 from llmrt.models.manifest import ModelManifest, TensorMetadata
 from llmrt.models.materializer import TensorMaterializer
 from llmrt.tokenizer.base import Tokenizer, TokenizerError
+from llmrt.tokenizer.streaming import StreamingDetokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -601,7 +602,7 @@ class CausalLM:
         max_new_tokens: int = 16,
         eos_token_id: int | None = None,
         add_bos: bool = True,
-        use_batched_prefill: bool = True,
+        use_batched_prefill: bool = False,
         chunk_size: int | None = None,
         repetition_penalty: float = 1.0,
     ) -> list[int]:
@@ -801,22 +802,23 @@ class CausalLM:
             top_k=top_k,
         )
 
+        detok = StreamingDetokenizer(self.tokenizer)
         generated_ids: list[int] = [first_token]
         if first_token in stop_set or max_new_tokens == 1:
             x_fin = self.embed(first_token)
             self.multi_layer_decoder.step(x_fin, self._backend)
             self.total_generated_tokens += 1
             if first_token not in stop_set:
-                if self.tokenizer:
-                    yield self.tokenizer.decode([first_token])
-                else:
-                    yield str(first_token)
+                chunk = detok.add_token(first_token)
+                fin = detok.finalize()
+                out = (chunk or "") + (fin or "")
+                if out:
+                    yield out
             return
 
-        if self.tokenizer:
-            yield self.tokenizer.decode([first_token])
-        else:
-            yield str(first_token)
+        chunk = detok.add_token(first_token)
+        if chunk:
+            yield chunk
 
         curr_token = first_token
         while len(generated_ids) < max_new_tokens:
@@ -833,11 +835,14 @@ class CausalLM:
                 x_eos = self.embed(next_token)
                 self.multi_layer_decoder.step(x_eos, self._backend)
                 break
-            if self.tokenizer:
-                yield self.tokenizer.decode([next_token])
-            else:
-                yield str(next_token)
+            chunk = detok.add_token(next_token)
+            if chunk:
+                yield chunk
             curr_token = next_token
+
+        final_chunk = detok.finalize()
+        if final_chunk:
+            yield final_chunk
 
         if len(generated_ids) == max_new_tokens and generated_ids[-1] not in stop_set:
             x_last = self.embed(generated_ids[-1])
@@ -886,22 +891,23 @@ class CausalLM:
         first_logits = self.compute_logits(h_last)
         first_token = self.sample_greedy(first_logits)
 
+        detok = StreamingDetokenizer(self.tokenizer)
         generated_ids: list[int] = [first_token]
         if first_token in stop_set or max_new_tokens == 1:
             x_fin = self.embed(first_token)
             self.multi_layer_decoder.step(x_fin, self._backend)
             self.total_generated_tokens += 1
             if first_token not in stop_set:
-                if self.tokenizer:
-                    yield self.tokenizer.decode([first_token])
-                else:
-                    yield str(first_token)
+                chunk = detok.add_token(first_token)
+                fin = detok.finalize()
+                out = (chunk or "") + (fin or "")
+                if out:
+                    yield out
             return
 
-        if self.tokenizer:
-            yield self.tokenizer.decode([first_token])
-        else:
-            yield str(first_token)
+        chunk = detok.add_token(first_token)
+        if chunk:
+            yield chunk
 
         spec_cfg = SpeculativeConfig(draft_k=draft_k, mode=speculative_mode)
         spec_engine = SpeculativeEngine(
@@ -925,10 +931,9 @@ class CausalLM:
                 full_sequence.append(tok)
                 if tok in stop_set:
                     break
-                if self.tokenizer:
-                    yield self.tokenizer.decode([tok])
-                else:
-                    yield str(tok)
+                chunk = detok.add_token(tok)
+                if chunk:
+                    yield chunk
                 if len(generated_ids) >= max_new_tokens:
                     break
 
@@ -941,12 +946,15 @@ class CausalLM:
                 full_sequence.append(b_tok)
                 if b_tok in stop_set:
                     break
-                if self.tokenizer:
-                    yield self.tokenizer.decode([b_tok])
-                else:
-                    yield str(b_tok)
+                chunk = detok.add_token(b_tok)
+                if chunk:
+                    yield chunk
                 if b_tok == stop_eos:
                     break
+
+        final_chunk = detok.finalize()
+        if final_chunk:
+            yield final_chunk
 
         self.total_generated_tokens += len(generated_ids)
 

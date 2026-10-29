@@ -2317,17 +2317,21 @@ for chunk in stream:
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
+        let sseBuffer = '';
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
 
-          const textChunk = decoder.decode(value, { stream: true });
-          const lines = textChunk.split('\\n');
+          sseBuffer += decoder.decode(value, { stream: true });
+          const lines = sseBuffer.split('\\n');
+          // Retain the trailing incomplete line in the buffer
+          sseBuffer = lines.pop() || '';
 
           for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              const dataStr = line.slice(6).trim();
+            const trimmed = line.trim();
+            if (trimmed.startsWith('data: ')) {
+              const dataStr = trimmed.slice(6).trim();
               if (dataStr === '[DONE]') break;
               try {
                 const parsed = JSON.parse(dataStr);
@@ -2336,6 +2340,16 @@ for chunk in stream:
                 scheduleUpdate();
               } catch (err) {}
             }
+          }
+        }
+
+        if (sseBuffer.trim().startsWith('data: ')) {
+          const dataStr = sseBuffer.trim().slice(6).trim();
+          if (dataStr !== '[DONE]') {
+            try {
+              const parsed = JSON.parse(dataStr);
+              accumulated += parsed.choices?.[0]?.delta?.content || '';
+            } catch (err) {}
           }
         }
 

@@ -104,7 +104,11 @@ class MLXModelAdapter:
 
             for res in stream_gen:
                 self.total_generated_tokens += 1
-                yield res.text
+                text = res.text
+                if getattr(res, "finish_reason", None) == "length" and text.endswith("\ufffd"):
+                    text = text.rstrip("\ufffd")
+                if text:
+                    yield text
         finally:
             try:
                 if hasattr(mx, "synchronize"):
