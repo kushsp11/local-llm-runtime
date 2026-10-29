@@ -87,37 +87,49 @@ def main() -> None:
         v = mx.random.normal((batch_size, num_heads, s_kv, head_dim))
         mx.eval(q, k, v)
 
-        # Baseline: Materialized Attention (measured peak memory)
+        # 1. Output fidelity verification
+        out_mat = materialized_attention_reference(q, k, v, scale=scale, is_causal=False)
+        out_tiled = tiled_online_softmax_attention(q, k, v, scale=scale, tile_size=tile_size, is_causal=False)
+        mx.eval(out_mat, out_tiled)
+        max_diff = float(mx.max(mx.abs(out_mat - out_tiled)))
+        del out_mat, out_tiled
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+        # 2. Baseline: Materialized Attention (measured peak memory in isolation)
         mx.reset_peak_memory()
         out_mat = materialized_attention_reference(q, k, v, scale=scale, is_causal=False)
         mx.eval(out_mat)
         measured_peak_mat = mx.get_peak_memory()
+        del out_mat
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
 
-        # Tiled Attention: Warmup & Latency measurement
+        # 3. Tiled Attention: Latency measurement
         _ = tiled_online_softmax_attention(q, k, v, scale=scale, tile_size=tile_size, is_causal=False)
         stats = TiledAttentionStats(tile_size=tile_size)
         iters = 5
         t0 = time.perf_counter()
         for _ in range(iters):
-            out_tiled = tiled_online_softmax_attention(
+            out_bench = tiled_online_softmax_attention(
                 q, k, v, scale=scale, tile_size=tile_size, is_causal=False, stats=stats
             )
-            mx.eval(out_tiled)
+            mx.eval(out_bench)
         t_elapsed = (time.perf_counter() - t0) / iters
-
-        # Tiled Attention (measured peak memory)
-        del out_tiled
+        del out_bench
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
+
+        # 4. Tiled Attention: Peak memory measurement in isolation (without live reference outputs)
         mx.reset_peak_memory()
         out_tiled = tiled_online_softmax_attention(
             q, k, v, scale=scale, tile_size=tile_size, is_causal=False
         )
         mx.eval(out_tiled)
         measured_peak_tiled = mx.get_peak_memory()
-
-        # Fidelity
-        max_diff = float(mx.max(mx.abs(out_mat - out_tiled)))
+        del out_tiled
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
 
         # Theoretical working set of the attention matrix alone
         elem_bytes = 4  # float32 in MLX
@@ -157,36 +169,53 @@ def main() -> None:
         v = mx.random.normal((batch_size, num_heads, s_kv_total, head_dim))
         mx.eval(q, k, v)
 
-        # Baseline: Materialized Attention (measured peak memory)
+        # 1. Output fidelity verification
+        out_mat = materialized_attention_reference(
+            q, k, v, scale=scale, is_causal=True, offset=s_kv_total - s_q
+        )
+        out_tiled = tiled_online_softmax_attention(
+            q, k, v, scale=scale, tile_size=tile_size, is_causal=True, offset=s_kv_total - s_q
+        )
+        mx.eval(out_mat, out_tiled)
+        max_diff = float(mx.max(mx.abs(out_mat - out_tiled)))
+        del out_mat, out_tiled
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+        # 2. Baseline: Materialized Attention (measured peak memory in isolation)
         mx.reset_peak_memory()
         out_mat = materialized_attention_reference(
             q, k, v, scale=scale, is_causal=True, offset=s_kv_total - s_q
         )
         mx.eval(out_mat)
         measured_peak_mat = mx.get_peak_memory()
+        del out_mat
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
 
-        # Tiled Attention: Latency measurement
+        # 3. Tiled Attention: Latency measurement
         iters = 3
         t0 = time.perf_counter()
         for _ in range(iters):
-            out_tiled = tiled_online_softmax_attention(
+            out_bench = tiled_online_softmax_attention(
                 q, k, v, scale=scale, tile_size=tile_size, is_causal=True, offset=s_kv_total - s_q
             )
-            mx.eval(out_tiled)
+            mx.eval(out_bench)
         t_elapsed = (time.perf_counter() - t0) / iters
-
-        # Tiled Attention (measured peak memory)
-        del out_tiled
+        del out_bench
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
+
+        # 4. Tiled Attention: Peak memory measurement in isolation (without live reference outputs)
         mx.reset_peak_memory()
         out_tiled = tiled_online_softmax_attention(
             q, k, v, scale=scale, tile_size=tile_size, is_causal=True, offset=s_kv_total - s_q
         )
         mx.eval(out_tiled)
         measured_peak_tiled = mx.get_peak_memory()
-
-        max_diff = float(mx.max(mx.abs(out_mat - out_tiled)))
+        del out_tiled
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
 
         elem_bytes = 4
         theo_mat_matrix_bytes = batch_size * num_heads * s_q * s_kv_total * elem_bytes

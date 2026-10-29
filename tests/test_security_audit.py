@@ -87,8 +87,7 @@ def test_cors_restriction_on_management_endpoints():
             # 1. Untrusted origin to /api/models/load via OPTIONS preflight -> no wildcard origin header
             res_opt = client.options("/api/models/load", headers={"Origin": "https://evil.com"})
             assert res_opt.status_code == 204
-            assert res_opt.headers.get("Access-Control-Allow-Origin") != "*"
-            assert res_opt.headers.get("Access-Control-Allow-Origin") != "https://evil.com"
+            assert res_opt.headers.get("Access-Control-Allow-Origin") is None
 
             # 2. Untrusted origin to /api/models/load via POST -> 403 Forbidden
             res_post = client.post(
@@ -99,10 +98,28 @@ def test_cors_restriction_on_management_endpoints():
             assert res_post.status_code == 403
             assert "Cross-origin requests" in res_post.json()["error"]["message"]
 
-            # 3. Trusted local origin (e.g. local UI or localhost app) -> allowed
+            # 3. Untrusted origin to /v1/chat/completions via OPTIONS -> no allow origin header
+            res_inf_opt = client.options("/v1/chat/completions", headers={"Origin": "https://evil.com"})
+            assert res_inf_opt.status_code == 204
+            assert res_inf_opt.headers.get("Access-Control-Allow-Origin") is None
+
+            # 4. Untrusted origin to /v1/chat/completions via POST -> 403 Forbidden
+            res_inf_post = client.post(
+                "/v1/chat/completions",
+                headers={"Origin": "https://evil.com"},
+                json={"model": "sec-model", "messages": [{"role": "user", "content": "hello"}]}
+            )
+            assert res_inf_post.status_code == 403
+            assert "Cross-origin requests" in res_inf_post.json()["error"]["message"]
+
+            # 5. Trusted local origin (e.g. local UI or localhost app) -> allowed on both
             res_local = client.options("/api/models/load", headers={"Origin": "http://localhost:3000"})
             assert res_local.status_code == 204
             assert res_local.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
+
+            res_inf_local = client.options("/v1/chat/completions", headers={"Origin": "http://localhost:3000"})
+            assert res_inf_local.status_code == 204
+            assert res_inf_local.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
     finally:
         server.server_close()
 

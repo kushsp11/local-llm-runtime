@@ -2,7 +2,7 @@
 
 Evaluates:
 1. Standard Autoregressive Streaming Decode (Baseline: 1 token / stream step).
-2. Speculative Streaming Decode (Prompt-lookup / draft proposal + target parallel verification).
+2. Speculative Streaming Decode (Prompt-lookup draft proposal + sequential target verification with early-rejection exit).
 3. Measures actual generated token IDs directly from execution path (not decoded string chunks).
 4. Tracks accepted, rejected, bonus, and drafted tokens from SpeculativeEngine telemetry.
 5. Runs paired repeated comparisons with warmups and alternating execution orders.
@@ -161,7 +161,7 @@ def main() -> None:
     evidence: dict[str, Any] = {
         "milestone": "M21",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "description": "Speculative decoding with parallel target verification to amortize memory streaming bandwidth.",
+        "description": "Speculative decoding with sequential candidate verification and early-rejection exit.",
         "environment": {
             "platform": platform.platform(),
             "machine": platform.machine(),

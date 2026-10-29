@@ -5,9 +5,9 @@ Implements:
 - SpeculativeDraftEngine: Draft token generation strategies:
   1. Prompt-Lookup (N-Gram prefix matching from prompt & generated context)
   2. Small Draft Model proposal (e.g. resident lightweight draft model)
-- SpeculativeVerifier: Single parallel forward pass verification of K candidate tokens
-- KV Cache Rollback & Synchronization: Trimming paged/contiguous KV states to accepted token length
-- Real-time telemetry tracking: acceptance rate, tokens generated per target forward pass, speedup ratio
+- SpeculativeVerifier: Sequential target model verification of K candidate tokens with early-rejection exit and bonus token generation
+- KV Cache Synchronization: Sequential verification stops at first rejection, preventing invalid KV cache states
+- Real-time telemetry tracking: acceptance rate, target decode steps, verification iterations, speedup ratio
 """
 from __future__ import annotations
 
@@ -112,6 +112,7 @@ class SpeculativeEngine:
             "total_rejected_tokens": 0,
             "total_bonus_tokens": 0,
             "total_verification_steps": 0,
+            "total_target_decode_steps": 0,
             "total_draft_time_ms": 0.0,
             "total_verify_time_ms": 0.0,
         }
@@ -122,7 +123,15 @@ class SpeculativeEngine:
         return self.telemetry["total_accepted_tokens"] / float(drafts) if drafts > 0 else 0.0
 
     @property
+    def tokens_per_target_decode_step(self) -> float:
+        """Average tokens emitted per individual target decode step."""
+        steps = self.telemetry["total_target_decode_steps"]
+        total_tokens = self.telemetry["total_accepted_tokens"] + self.telemetry["total_bonus_tokens"]
+        return total_tokens / float(steps) if steps > 0 else 1.0
+
+    @property
     def tokens_per_target_forward(self) -> float:
+        """Average tokens emitted per verification iteration."""
         steps = self.telemetry["total_verification_steps"]
         total_tokens = self.telemetry["total_accepted_tokens"] + self.telemetry["total_bonus_tokens"]
         return total_tokens / float(steps) if steps > 0 else 1.0
@@ -174,6 +183,7 @@ class SpeculativeEngine:
         if not draft_candidates:
             # Fallback: single greedy decode step on current token
             next_token, _ = self.target_model.decode_step(current_sequence[-1])
+            self.telemetry["total_target_decode_steps"] += 1
             elapsed_ms = (time.perf_counter() - t0_verify) * 1000.0
             self.telemetry["total_verify_time_ms"] += elapsed_ms
             return SpeculativeStepResult(
@@ -186,10 +196,13 @@ class SpeculativeEngine:
             )
 
         # -------------------------------------------------------------
-        # Single parallel forward pass over K candidate tokens
-        # The target model's weights are streamed ONCE for all K tokens!
+        # Sequential verification with early-rejection exit
+        #
+        # Evaluates candidate draft tokens sequentially using target decode
+        # steps until a candidate is rejected or all K candidates are accepted.
+        # Halting early upon first mismatch avoids corrupting the KV cache and
+        # avoids wasting compute on discarded speculation branches.
         # -------------------------------------------------------------
-        # Target model evaluates positions [current_pos, ..., current_pos + K - 1]
         accepted: list[int] = []
         bonus_token: int | None = None
 
@@ -205,6 +218,7 @@ class SpeculativeEngine:
         curr_token = current_sequence[-1]
         for i, candidate in enumerate(draft_candidates):
             target_next, _ = self.target_model.decode_step(curr_token)
+            self.telemetry["total_target_decode_steps"] += 1
             if target_next == candidate:
                 # Candidate accepted!
                 accepted.append(candidate)
@@ -219,6 +233,7 @@ class SpeculativeEngine:
         # If all K draft candidates were accepted and didn't hit EOS, generate bonus token
         if len(accepted) == len(draft_candidates) and (accepted[-1] not in eos_set):
             bonus_token, _ = self.target_model.decode_step(accepted[-1])
+            self.telemetry["total_target_decode_steps"] += 1
 
         elapsed_ms = (time.perf_counter() - t0_verify) * 1000.0
         self.telemetry["total_verify_time_ms"] += elapsed_ms

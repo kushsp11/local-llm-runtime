@@ -521,28 +521,40 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 return True
         return False
 
+    def _has_valid_api_key(self) -> bool:
+        """Check if incoming request contains a valid API key matching server config."""
+        if not self.engine.config.api_key:
+            return False
+        auth_header = self.headers.get("Authorization", "")
+        expected = f"Bearer {self.engine.config.api_key}"
+        x_api_key = self.headers.get("x-api-key", "")
+        return (auth_header == expected or x_api_key == self.engine.config.api_key)
+
     def _send_cors_headers(self, path: str | None = None) -> None:
         origin = self.headers.get("Origin", "")
         req_path = path or getattr(self, "path", "").split("?")[0].rstrip("/")
         is_mgmt_path = req_path.startswith("/api/models/") or req_path.startswith("/api/hf/") or req_path == "/api/benchmark/run"
 
         if origin:
-            if is_mgmt_path:
-                # Never emit wildcard for management paths; only allow trusted origins
-                if self._is_trusted_origin(origin):
-                    self.send_header("Access-Control-Allow-Origin", origin)
-                    self.send_header("Vary", "Origin")
-            else:
-                if self._is_trusted_origin(origin):
-                    self.send_header("Access-Control-Allow-Origin", origin)
-                    self.send_header("Vary", "Origin")
-                else:
-                    self.send_header("Access-Control-Allow-Origin", "*")
-        else:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            is_trusted = self._is_trusted_origin(origin)
+            has_valid_key = self._has_valid_api_key()
 
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, x-llmrt-speculative")
+            if is_trusted or has_valid_key:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-Requested-With, x-llmrt-speculative, x-api-key",
+                )
+        else:
+            if not is_mgmt_path:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-Requested-With, x-llmrt-speculative, x-api-key",
+                )
 
     def do_OPTIONS(self) -> None:
         """Handle CORS preflight requests."""
@@ -561,6 +573,16 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         parsed_path = self.path.split("?")[0].rstrip("/")
         if parsed_path == "":
             parsed_path = "/"
+
+        origin = self.headers.get("Origin", "")
+        if origin and not self._is_trusted_origin(origin) and not self._has_valid_api_key():
+            logger.warning("Blocked untrusted cross-origin GET request to %s from Origin: %s", parsed_path, origin)
+            self._send_json_error(
+                403,
+                f"Cross-origin requests from '{origin}' are not allowed. "
+                "Configure cors_allowed_origins or supply a valid API key.",
+            )
+            return
 
         if parsed_path in ("/", "/index.html", "/ui"):
             self._handle_ui()
@@ -590,14 +612,18 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         parsed_path = self.path.split("?")[0].rstrip("/")
         origin = self.headers.get("Origin", "")
 
-        # 1. Protect management endpoints against cross-origin abuse (CSRF / unauthorized web access)
-        if parsed_path in ("/api/models/load", "/api/models/unload", "/api/hf/download", "/api/hf/cancel", "/api/benchmark/run"):
-            if origin and not self._is_trusted_origin(origin):
-                logger.warning("Blocked cross-origin request to %s from untrusted Origin: %s", parsed_path, origin)
-                self._send_json_error(403, f"Cross-origin requests from '{origin}' to administrative endpoints are blocked.")
-                return
+        # 1. Enforce cross-origin restriction: untrusted origins cannot call any endpoints without an API key
+        if origin and not self._is_trusted_origin(origin) and not self._has_valid_api_key():
+            logger.warning("Blocked untrusted cross-origin POST request to %s from Origin: %s", parsed_path, origin)
+            self._send_json_error(
+                403,
+                f"Cross-origin requests from '{origin}' are not allowed. "
+                "Configure cors_allowed_origins or supply a valid API key.",
+            )
+            return
 
-            # Check network exposure without authentication
+        # 2. Protect management endpoints against unauthenticated remote network exposure
+        if parsed_path in ("/api/models/load", "/api/models/unload", "/api/hf/download", "/api/hf/cancel", "/api/benchmark/run"):
             if self.engine.config.host not in ("127.0.0.1", "localhost", "::1") and not self.engine.config.api_key:
                 client_ip = self.client_address[0] if self.client_address else ""
                 if client_ip not in ("127.0.0.1", "localhost", "::1"):
