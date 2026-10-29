@@ -425,15 +425,27 @@ class CausalLM:
             else:
                 last_row = arr
 
-            if repetition_penalty != 1.0 and history:
-                # Vectorized repetition penalty across recent tokens
-                recent_history = list(set(history[-256:] if len(history) > 256 else history))
-                valid_tids = [tid for tid in recent_history if 0 <= tid < last_row.shape[0]]
-                if valid_tids:
-                    tids_arr = mx.array(valid_tids, dtype=mx.int32)
-                    vals = last_row[tids_arr]
-                    penalized = mx.where(vals > 0, vals / repetition_penalty, vals * repetition_penalty)
-                    last_row[tids_arr] = penalized
+            if history and len(history) >= 2:
+                recent_window = history[-128:]
+                last_tok = recent_window[-1]
+                # 1. 2-gram cycle breaker: ban any token that already followed last_tok >= 2 times
+                following = [recent_window[i + 1] for i in range(len(recent_window) - 1) if recent_window[i] == last_tok]
+                from collections import Counter
+                banned = [tid for tid, cnt in Counter(following).items() if cnt >= 2 and 0 <= tid < last_row.shape[0]]
+                if banned:
+                    banned_arr = mx.array(banned, dtype=mx.int32)
+                    last_row[banned_arr] = float("-inf")
+
+                # 2. Frequency-scaled repetition penalty
+                if repetition_penalty != 1.0:
+                    counts = Counter(recent_window)
+                    valid_items = [(tid, cnt) for tid, cnt in counts.items() if 0 <= tid < last_row.shape[0] and tid not in banned]
+                    if valid_items:
+                        tids_arr = mx.array([item[0] for item in valid_items], dtype=mx.int32)
+                        pens_arr = mx.array([repetition_penalty ** min(item[1], 4) for item in valid_items], dtype=mx.float32)
+                        vals = last_row[tids_arr]
+                        penalized = mx.where(vals > 0, vals / pens_arr, vals * pens_arr)
+                        last_row[tids_arr] = penalized
 
             if temperature > 0.0:
                 scaled_logits = last_row / temperature
@@ -451,12 +463,22 @@ class CausalLM:
             fl = list(struct.unpack(f"{len(raw)//4}f", raw))
             # Take last vocab_size slice
             last_logits = fl[-self.vocab_size :]
-            if repetition_penalty != 1.0 and history:
-                seen = set(history[-256:]) if len(history) > 256 else set(history)
-                for tid in seen:
-                    if 0 <= tid < len(last_logits):
-                        val = last_logits[tid]
-                        last_logits[tid] = val / repetition_penalty if val > 0 else val * repetition_penalty
+            if history and len(history) >= 2:
+                recent_window = history[-128:]
+                last_tok = recent_window[-1]
+                from collections import Counter
+                following = [recent_window[i + 1] for i in range(len(recent_window) - 1) if recent_window[i] == last_tok]
+                banned_set = {tid for tid, cnt in Counter(following).items() if cnt >= 2 and 0 <= tid < len(last_logits)}
+                for tid in banned_set:
+                    last_logits[tid] = float("-inf")
+
+                if repetition_penalty != 1.0:
+                    counts = Counter(recent_window)
+                    for tid, cnt in counts.items():
+                        if 0 <= tid < len(last_logits) and tid not in banned_set:
+                            pen = repetition_penalty ** min(cnt, 4)
+                            val = last_logits[tid]
+                            last_logits[tid] = val / pen if val > 0 else val * pen
             return max(range(len(last_logits)), key=lambda i: last_logits[i])
 
     # ------------------------------------------------------------------
