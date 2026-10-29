@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 @dataclasses.dataclass
 class ServerConfig:
     """Configuration options for llmrt serve."""
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8000
     model_path: str = "models/SmolLM2-135M"
     device_capacity_bytes: int = 1024 * 1024 * 1024  # 1.0 GB
@@ -48,6 +48,7 @@ class ServerConfig:
     speculative: bool = False
     speculative_k: int = 4
     api_key: str | None = None
+    cors_allowed_origins: list[str] | None = None
     enable_attention_sink: bool = True
     sink_tokens: int = 4
     sliding_window_size: int | None = 2048
@@ -501,8 +502,44 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         """Suppress default HTTP server stderr spew; log at debug level."""
         logger.debug("%s - - [%s] %s", self.address_string(), self.log_date_time_string(), format % args)
 
-    def _send_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
+    def _is_trusted_origin(self, origin: str) -> bool:
+        """Check if an Origin header is a trusted local or allowed origin."""
+        if not origin:
+            return True
+        import urllib.parse
+        parsed = urllib.parse.urlparse(origin)
+        hostname = (parsed.hostname or "").lower()
+        if hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+            return True
+        cfg_host = (self.engine.config.host or "").lower()
+        if cfg_host not in ("0.0.0.0", "") and hostname == cfg_host:
+            return True
+        allowed = getattr(self.engine.config, "cors_allowed_origins", None)
+        if allowed:
+            if "*" in allowed or origin in allowed:
+                return True
+        return False
+
+    def _send_cors_headers(self, path: str | None = None) -> None:
+        origin = self.headers.get("Origin", "")
+        req_path = path or getattr(self, "path", "").split("?")[0].rstrip("/")
+        is_mgmt_path = req_path.startswith("/api/models/") or req_path.startswith("/api/hf/") or req_path == "/api/benchmark/run"
+
+        if origin:
+            if is_mgmt_path:
+                # Never emit wildcard for management paths; only allow trusted origins
+                if self._is_trusted_origin(origin):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+            else:
+                if self._is_trusted_origin(origin):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                else:
+                    self.send_header("Access-Control-Allow-Origin", "*")
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")
+
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, x-llmrt-speculative")
 
@@ -550,8 +587,24 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             pass
 
         parsed_path = self.path.split("?")[0].rstrip("/")
+        origin = self.headers.get("Origin", "")
 
-        # Check API key if configured
+        # 1. Protect management endpoints against cross-origin abuse (CSRF / unauthorized web access)
+        if parsed_path in ("/api/models/load", "/api/models/unload", "/api/hf/download", "/api/hf/cancel", "/api/benchmark/run"):
+            if origin and not self._is_trusted_origin(origin):
+                logger.warning("Blocked cross-origin request to %s from untrusted Origin: %s", parsed_path, origin)
+                self._send_json_error(403, f"Cross-origin requests from '{origin}' to administrative endpoints are blocked.")
+                return
+
+            # Check network exposure without authentication
+            if self.engine.config.host not in ("127.0.0.1", "localhost", "::1") and not self.engine.config.api_key:
+                client_ip = self.client_address[0] if self.client_address else ""
+                if client_ip not in ("127.0.0.1", "localhost", "::1"):
+                    logger.warning("Blocked unauthenticated remote network request to %s from %s", parsed_path, client_ip)
+                    self._send_json_error(403, "Remote network access to model management endpoints requires an api_key configured on the server.")
+                    return
+
+        # 2. Check API key if configured
         if self.engine.config.api_key:
             auth_header = self.headers.get("Authorization", "")
             expected = f"Bearer {self.engine.config.api_key}"
@@ -890,15 +943,30 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(400, "Missing 'repo_id' in request body.")
             return
 
+        if not HFDownloadManager.is_valid_repo_id(repo_id):
+            self._send_json_error(
+                400,
+                f"Invalid or unsafe 'repo_id' '{repo_id}'. Must be in 'owner/model' or 'model' format "
+                "without directory traversal sequences ('..') or invalid characters."
+            )
+            return
+
         if custom_dest:
             from pathlib import Path
-            from llmrt.server.model_discovery import register_custom_model_dir
             target_p = Path(custom_dest).expanduser().resolve()
+            if str(target_p) in ("/", "/etc", "/var", "/usr", "/bin", "/sbin", "/System", "/private", "/private/etc"):
+                self._send_json_error(400, "Custom destination cannot target a root system directory.")
+                return
+            from llmrt.server.model_discovery import register_custom_model_dir
             register_custom_model_dir(target_p)
             register_custom_model_dir(target_p.parent)
 
         mgr = HFDownloadManager.get_instance()
-        res = mgr.start_download(repo_id, custom_dest=custom_dest)
+        try:
+            res = mgr.start_download(repo_id, custom_dest=custom_dest)
+        except ValueError as err:
+            self._send_json_error(400, str(err))
+            return
         status_code = 200 if res.get("status") == "ok" else 400
         self._send_json_response(status_code, res)
 
@@ -1511,6 +1579,10 @@ def run_server(config: ServerConfig, open_browser: bool = False) -> None:
     print(f"  Active Model:  {active_desc}")
     print(f"  Memory Budget: {config.device_capacity_bytes / (1024**3):.2f} GB | Mode: {config.execution_mode}{q_info}{spec_info}")
     print("=" * 72)
+    if config.host not in ("127.0.0.1", "localhost", "::1") and not config.api_key:
+        print("⚠️  SECURITY WARNING: Server is bound to a network interface (0.0.0.0) without an API key!")
+        print("   Anyone on your local network can access models and execute inference.")
+        print("   To protect your runtime, specify --api-key <secret> or bind to --host 127.0.0.1.\n")
     print("Press Ctrl+C to shut down gracefully.\n")
 
     if open_browser:

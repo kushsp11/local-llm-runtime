@@ -63,3 +63,26 @@ def test_download_manager_lifecycle():
         assert res_cancel["status"] == "ok"
         assert mgr.status == "error"
         assert "cancelled" in mgr.error.lower()
+
+
+def test_path_traversal_prevention():
+    """Verify that malicious repo_id inputs attempting directory traversal are rejected."""
+    bad_inputs = [
+        "../etc/cron.d/evil",
+        "../../escape",
+        "..",
+        "/absolute/path",
+        "owner/../../model",
+        "owner/model/extra/path",
+        "owner\\model",
+        "owner/model;rm -rf",
+        "",
+        "   ",
+    ]
+    mgr = HFDownloadManager.get_instance()
+    for bad in bad_inputs:
+        assert not HFDownloadManager.is_valid_repo_id(bad), f"Should be invalid: {bad}"
+        with pytest.raises(ValueError):
+            HFDownloadManager.resolve_destination(bad)
+        res = mgr.start_download(bad)
+        assert res["status"] == "error", f"Should fail start_download: {bad}"

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -162,29 +163,67 @@ class HFDownloadManager:
             return cls._instance
 
     @staticmethod
+    def is_valid_repo_id(repo_id: str) -> bool:
+        """Validate that repo_id conforms to Hugging Face naming conventions and contains no path traversal."""
+        if not repo_id or not isinstance(repo_id, str):
+            return False
+        clean = repo_id.strip()
+        if not clean:
+            return False
+        # Disallow backslashes, double dots, null bytes, or leading/trailing slashes
+        if ".." in clean or "\\" in clean or "\0" in clean or clean.startswith("/") or clean.endswith("/"):
+            return False
+        # Hugging Face format: [namespace/]model_name
+        pattern = r"^[a-zA-Z0-9][a-zA-Z0-9._-]*(?:/[a-zA-Z0-9][a-zA-Z0-9._-]*)*$"
+        if not re.match(pattern, clean):
+            return False
+        parts = clean.split("/")
+        if len(parts) > 2:
+            return False
+        for part in parts:
+            if part in (".", "..") or not part:
+                return False
+        return True
+
+    @staticmethod
     def resolve_destination(repo_id: str, custom_dest: Path | str | None = None) -> Path:
-        """Resolve physical destination path for the repo."""
+        """Resolve physical destination path for the repo with path traversal protection."""
+        if not HFDownloadManager.is_valid_repo_id(repo_id):
+            raise ValueError(
+                f"Invalid repository ID '{repo_id}'. Must be in 'owner/model' or 'model' format "
+                "without directory traversal sequences ('..') or invalid characters."
+            )
+
         parts = repo_id.strip("/").split("/")
         org = parts[0] if len(parts) > 1 else "misc"
         model_name = parts[1] if len(parts) > 1 else parts[0]
 
         if custom_dest is not None:
             custom_path = Path(custom_dest).expanduser().resolve()
-            # If the user passed a parent directory, append org/model_name
-            if custom_path.name != model_name:
-                dest = custom_path / org / model_name
-            else:
+            # If the user passed a directory ending with the model name, use directly
+            if custom_path.name == model_name:
                 dest = custom_path
-            dest.mkdir(parents=True, exist_ok=True)
-            return dest
-
-        lmstudio_dir = Path.home() / ".lmstudio" / "models"
-        if lmstudio_dir.exists():
-            dest = lmstudio_dir / org / model_name
+                base_dir = custom_path.parent
+            else:
+                dest = custom_path / org / model_name
+                base_dir = custom_path
         else:
-            dest = Path.cwd() / "models" / org / model_name
+            lmstudio_dir = (Path.home() / ".lmstudio" / "models").resolve()
+            if lmstudio_dir.exists():
+                base_dir = lmstudio_dir
+            else:
+                base_dir = (Path.cwd() / "models").resolve()
+            dest = base_dir / org / model_name
+
+        dest = dest.resolve()
+        # Verify that dest is strictly contained within base_dir
+        try:
+            dest.relative_to(base_dir)
+        except ValueError:
+            raise ValueError(f"Security error: Destination '{dest}' escapes base directory '{base_dir}'.")
+
         dest.mkdir(parents=True, exist_ok=True)
-        return dest.resolve()
+        return dest
 
     def get_status(self) -> dict[str, Any]:
         """Return download progress and status for UI & API polling."""
@@ -205,6 +244,21 @@ class HFDownloadManager:
 
     def start_download(self, repo_id: str, custom_dest: Path | str | None = None) -> dict[str, Any]:
         """Initiate background download of a Hugging Face model repository."""
+        clean_repo = (repo_id or "").strip()
+        if not self.is_valid_repo_id(clean_repo):
+            return {
+                "status": "error",
+                "message": f"Invalid repository ID '{repo_id}'. Must be in 'owner/model' or 'model' format without directory traversal.",
+            }
+
+        try:
+            resolved_dest = str(self.resolve_destination(clean_repo, custom_dest))
+        except ValueError as err:
+            return {
+                "status": "error",
+                "message": str(err),
+            }
+
         with self._lock:
             if self.status == "downloading":
                 return {
@@ -213,8 +267,8 @@ class HFDownloadManager:
                 }
 
             self.status = "downloading"
-            self.repo_id = repo_id.strip()
-            self.dest_path = str(self.resolve_destination(self.repo_id, custom_dest))
+            self.repo_id = clean_repo
+            self.dest_path = resolved_dest
             self.downloaded_bytes = 0
             self.total_bytes = 0
             self.current_file = "Preparing download..."

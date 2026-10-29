@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 from pathlib import Path
 
 
@@ -175,7 +176,7 @@ def main() -> None:
 
     serve_cmd = sub.add_parser("serve", help="Start local OpenAI & Anthropic-compatible server with Web UI")
     serve_cmd.add_argument("--model", type=str, default="/Users/kushalparikh/.lmstudio/models/lmstudio-community/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit", help="Model path")
-    serve_cmd.add_argument("--host", type=str, default="0.0.0.0", help="Host address to bind")
+    serve_cmd.add_argument("--host", type=str, default="127.0.0.1", help="Host address to bind (default: 127.0.0.1)")
     serve_cmd.add_argument("--port", type=int, default=8000, help="Port to bind")
     serve_cmd.add_argument("--budget-gb", type=float, default=2.0, help="Device memory budget in GB")
     serve_cmd.add_argument("--kv-budget-mb", type=float, default=4.0, help="KV cache budget in MB")
@@ -188,7 +189,7 @@ def main() -> None:
     serve_cmd.add_argument("--sink-tokens", type=int, default=4, help="Number of attention sink tokens")
     serve_cmd.add_argument("--window-size", type=int, default=2048, help="Sliding window size in tokens")
     serve_cmd.add_argument("--repetition-penalty", type=float, default=1.15, help="Repetition penalty factor")
-    serve_cmd.add_argument("--api-key", type=str, default=None, help="Optional API key for Bearer auth")
+    serve_cmd.add_argument("--api-key", type=str, default=None, help="Optional API key for Bearer auth (or set LLMRT_API_KEY)")
     serve_cmd.add_argument("--open-browser", action="store_true", help="Automatically open Web UI in browser on launch")
 
     ui_cmd = sub.add_parser("ui", help="Launch local Web UI & API server in browser")
@@ -453,7 +454,7 @@ def main() -> None:
             sink_tokens=args.sink_tokens,
             sliding_window_size=args.window_size,
             repetition_penalty=getattr(args, "repetition_penalty", 1.15),
-            api_key=args.api_key,
+            api_key=args.api_key or os.getenv("LLMRT_API_KEY"),
             lazy_load=lazy_load,
         )
         open_browser = getattr(args, "open_browser", False) if args.command == "ui" else False
