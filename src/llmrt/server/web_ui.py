@@ -1125,8 +1125,9 @@ def get_web_ui_html() -> str:
               <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                 <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('speed')">⚡ Quick Speed (50 tokens)</button>
                 <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('coding')">💻 Python Coding (100 tokens)</button>
-                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('longqa')">📚 Long Context QA (200 tokens)</button>
-                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('reasoning')">🧠 Deep Reasoning (500 tokens)</button>
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('longqa')">📚 Long Context QA (250 tokens)</button>
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('reasoning')">🧠 Deep Reasoning (1000 tokens)</button>
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('full')">🏆 Full Analysis (1500 tokens)</button>
               </div>
             </div>
 
@@ -1137,8 +1138,8 @@ def get_web_ui_html() -> str:
 
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
               <div style="display: flex; align-items: center; gap: 12px;">
-                <label style="font-size: 0.76rem; color: var(--text-muted);">Max Tokens: <span id="bench-tokens-val" style="color: #f8fafc; font-weight: 600;">80</span></label>
-                <input type="range" id="bench-max-tokens" min="20" max="500" step="10" value="80" oninput="document.getElementById('bench-tokens-val').innerText = this.value" style="width: 140px;">
+                <label style="font-size: 0.76rem; color: var(--text-muted);">Max Tokens: <span id="bench-tokens-val" style="color: #f8fafc; font-weight: 600;">100</span></label>
+                <input type="range" id="bench-max-tokens" min="20" max="2000" step="20" value="100" oninput="document.getElementById('bench-tokens-val').innerText = this.value" style="width: 150px;">
               </div>
               <div style="display: flex; align-items: center; gap: 14px;">
                 <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-muted); cursor: pointer;" title="Skip reasoning chain and generate direct answer">
@@ -1495,12 +1496,16 @@ for chunk in stream:
         tokensVal.innerText = '100';
       } else if (preset === 'longqa') {
         promptInput.value = 'Compare and contrast Microservices architecture with Monolithic systems across three core dimensions: latency, deployment complexity, and fault isolation.';
-        tokensSlider.value = 200;
-        tokensVal.innerText = '200';
+        tokensSlider.value = 250;
+        tokensVal.innerText = '250';
       } else if (preset === 'reasoning') {
         promptInput.value = 'Compare and contrast Microservices architecture with Monolithic systems across three core dimensions: latency, deployment complexity, and fault isolation. Provide clear takeaways.';
-        tokensSlider.value = 500;
-        tokensVal.innerText = '500';
+        tokensSlider.value = 1000;
+        tokensVal.innerText = '1000';
+      } else if (preset === 'full') {
+        promptInput.value = 'Compare and contrast Microservices architecture with Monolithic systems across three core dimensions: latency, deployment complexity, and fault isolation. Provide clear takeaways.';
+        tokensSlider.value = 1500;
+        tokensVal.innerText = '1500';
       }
     }
 
@@ -1560,11 +1565,11 @@ for chunk in stream:
               const thoughts = openMatch ? openMatch[1].trim() : rawOutput;
               outputText.innerHTML = `
                 <details class="thought-box" open>
-                  <summary>💭 Thinking (hit max tokens before completion)</summary>
+                  <summary>💭 Thinking (hit ${maxTokens} token limit)</summary>
                   <div class="thought-content">${escapeHtml(thoughts)}</div>
                 </details>
                 <div style="font-size: 0.74rem; color: #c084fc; margin-top: 6px;">
-                  💡 Reasoning model reached token limit during thought process. Use <strong>Deep Reasoning (500 tokens)</strong> or toggle <strong>Skip Thinking</strong> for immediate answers.
+                  💡 Reasoning model reached token limit (${maxTokens} tokens) during its thought scratchpad. Select <strong>Deep Reasoning (1000 tokens)</strong> or <strong>Full Analysis (1500 tokens)</strong> so the model finishes thinking and outputs its answer, or toggle <strong>Skip Thinking</strong> for direct responses.
                 </div>
               `;
             }

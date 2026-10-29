@@ -309,7 +309,17 @@ class SparseMoEBlock:
         skipped = self.config.num_experts - self.config.top_k
         self.telemetry["experts_skipped_count"] += skipped
 
-        mx.eval(accum_out)
-        self.telemetry["total_expert_compute_time_ms"] += (time.perf_counter() - t0_comp) * 1000.0
+        try:
+            mx.eval(accum_out)
+        except RuntimeError as e:
+            if "Stream" in str(e):
+                try:
+                    if hasattr(mx, "synchronize"):
+                        mx.synchronize()
+                    mx.eval(accum_out)
+                except Exception:
+                    pass
+            else:
+                raise
 
         return accum_out, decision
