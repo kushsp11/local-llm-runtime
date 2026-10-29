@@ -184,6 +184,7 @@ class SpeculativeEngine:
             # Fallback: single greedy decode step on current token
             next_token, _ = self.target_model.decode_step(current_sequence[-1])
             self.telemetry["total_target_decode_steps"] += 1
+            self.telemetry["total_accepted_tokens"] += 1
             elapsed_ms = (time.perf_counter() - t0_verify) * 1000.0
             self.telemetry["total_verify_time_ms"] += elapsed_ms
             return SpeculativeStepResult(

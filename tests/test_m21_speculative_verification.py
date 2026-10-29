@@ -74,3 +74,7 @@ def test_empty_draft_fallback() -> None:
     assert res.bonus_token is None
     assert res.num_accepted == 1
     assert res.total_emitted == 1
+    assert engine.telemetry["total_accepted_tokens"] == 1
+    assert engine.telemetry["total_target_decode_steps"] == 1
+    assert engine.tokens_per_target_decode_step == 1.0
+    assert engine.tokens_per_target_forward == 1.0
