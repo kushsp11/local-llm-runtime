@@ -58,9 +58,15 @@ def test_partial_acceptance_with_rejection() -> None:
     # Candidate 20 accepted; candidate 30 rejected in favor of target's token 99
     assert res.accepted_tokens == [20, 99]
     assert res.bonus_token is None
-    assert res.num_accepted == 2
+    # Only candidate 20 was accepted from draft; 99 is a target replacement token
+    assert res.num_accepted == 1
     assert res.total_emitted == 2
-    assert res.acceptance_rate == 2.0 / 3.0
+    assert res.acceptance_rate == 1.0 / 3.0
+    assert engine.telemetry["total_draft_tokens"] == 3
+    assert engine.telemetry["total_accepted_tokens"] == 1
+    assert engine.telemetry["total_rejected_tokens"] == 2
+    assert engine.telemetry["total_emitted_tokens"] == 2
+    assert engine.overall_acceptance_rate == 1.0 / 3.0
 
 
 def test_empty_draft_fallback() -> None:
@@ -97,12 +103,12 @@ def test_fallback_does_not_inflate_subsequent_acceptance_rate() -> None:
     # Model: 20 -> 30 (matches), 30 -> 99 (rejects candidate 40, accepts replacement 99)
     res2 = engine.verify_step([1, 10, 20], [30, 40])
     assert res2.accepted_tokens == [30, 99]
-    assert res2.num_accepted == 2
+    assert res2.num_accepted == 1
     assert res2.total_emitted == 2
-    # Total draft tokens: 2. Total accepted: 2.
-    # Acceptance rate must be exactly 1.0 (100%), NOT inflated to 150% by the earlier fallback!
+    # Total draft tokens: 2. Total accepted: 1 (only candidate 30 matched from draft).
+    # Acceptance rate must be exactly 0.5 (50%), NOT inflated by replacement or fallback!
     assert engine.telemetry["total_draft_tokens"] == 2
-    assert engine.telemetry["total_accepted_tokens"] == 2
-    assert engine.overall_acceptance_rate == 1.0
+    assert engine.telemetry["total_accepted_tokens"] == 1
+    assert engine.overall_acceptance_rate == 0.5
     assert engine.telemetry["total_emitted_tokens"] == 3
     assert engine.tokens_per_target_decode_step == 1.0

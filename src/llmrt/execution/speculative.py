@@ -219,12 +219,14 @@ class SpeculativeEngine:
         # Candidate i is verified using hidden state computed from candidate i-1
         all_drafts_accepted = True
         curr_token = current_sequence[-1]
+        matching_accepted = 0
         for i, candidate in enumerate(draft_candidates):
             target_next, _ = self.target_model.decode_step(curr_token)
             self.telemetry["total_target_decode_steps"] += 1
             if target_next == candidate:
                 # Candidate accepted!
                 accepted.append(candidate)
+                matching_accepted += 1
                 curr_token = candidate
                 if candidate in eos_set:
                     break
@@ -240,13 +242,12 @@ class SpeculativeEngine:
             self.telemetry["total_target_decode_steps"] += 1
 
         total_emitted = len(accepted) + (1 if bonus_token is not None else 0)
-        rate = len(accepted) / float(len(draft_candidates)) if draft_candidates else 1.0
+        rate = matching_accepted / float(len(draft_candidates)) if draft_candidates else 1.0
 
         elapsed_ms = (time.perf_counter() - t0_verify) * 1000.0
         self.telemetry["total_verify_time_ms"] += elapsed_ms
-        self.telemetry["total_accepted_tokens"] += len(accepted)
+        self.telemetry["total_accepted_tokens"] += matching_accepted
         self.telemetry["total_emitted_tokens"] += total_emitted
-        matching_accepted = sum(1 for c, a in zip(draft_candidates, accepted) if c == a)
         rejected = len(draft_candidates) - matching_accepted
         self.telemetry["total_rejected_tokens"] += rejected
         if bonus_token is not None:
@@ -256,7 +257,7 @@ class SpeculativeEngine:
             draft_tokens=draft_candidates,
             accepted_tokens=accepted,
             bonus_token=bonus_token,
-            num_accepted=len(accepted),
+            num_accepted=matching_accepted,
             total_emitted=total_emitted,
             acceptance_rate=rate,
             verify_latency_ms=elapsed_ms,
