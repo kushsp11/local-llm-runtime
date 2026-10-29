@@ -109,6 +109,7 @@ class SpeculativeEngine:
         self.telemetry = {
             "total_draft_tokens": 0,
             "total_accepted_tokens": 0,
+            "total_rejected_tokens": 0,
             "total_bonus_tokens": 0,
             "total_verification_steps": 0,
             "total_draft_time_ms": 0.0,
@@ -222,6 +223,9 @@ class SpeculativeEngine:
         elapsed_ms = (time.perf_counter() - t0_verify) * 1000.0
         self.telemetry["total_verify_time_ms"] += elapsed_ms
         self.telemetry["total_accepted_tokens"] += len(accepted)
+        matching_accepted = sum(1 for c, a in zip(draft_candidates, accepted) if c == a)
+        rejected = len(draft_candidates) - matching_accepted
+        self.telemetry["total_rejected_tokens"] += rejected
         if bonus_token is not None:
             self.telemetry["total_bonus_tokens"] += 1
 

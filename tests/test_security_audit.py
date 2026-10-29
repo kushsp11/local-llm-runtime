@@ -8,14 +8,17 @@ Verifies:
 5. Path containment validation for custom destination directories.
 """
 from pathlib import Path
+import sys
 import threading
 import time
 import httpx
 import pytest
 
+sys.path.insert(0, str(Path(__file__).parent))
+from test_m22_server import MockCausalLM, get_free_port
+
 from llmrt.server.app import ServerConfig, LLMRTEngine, create_server
 from llmrt.models.hf_downloader import HFDownloadManager
-from tests.test_m22_server import MockCausalLM, get_free_port
 
 
 def test_server_default_bind_address():
@@ -102,3 +105,25 @@ def test_cors_restriction_on_management_endpoints():
             assert res_local.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
     finally:
         server.server_close()
+
+
+def test_non_loopback_binding_requires_auth():
+    """Verify binding to non-loopback interface (0.0.0.0) strictly requires an api_key or explicit override."""
+    port = get_free_port()
+    mock_model = MockCausalLM("sec-model")
+
+    # 1. Non-loopback without api_key and without allow_unauthenticated -> ValueError
+    cfg_insecure = ServerConfig(host="0.0.0.0", port=port, model_path="sec-model")
+    engine = LLMRTEngine(cfg_insecure, model=mock_model)
+    with pytest.raises(ValueError, match="Binding server to non-loopback interface"):
+        create_server(cfg_insecure, engine=engine)
+
+    # 2. Non-loopback with api_key -> succeeds
+    cfg_auth = ServerConfig(host="0.0.0.0", port=port, model_path="sec-model", api_key="secret-key")
+    server_auth = create_server(cfg_auth, engine=engine)
+    server_auth.server_close()
+
+    # 3. Non-loopback with allow_unauthenticated=True -> succeeds
+    cfg_override = ServerConfig(host="0.0.0.0", port=port, model_path="sec-model", allow_unauthenticated=True)
+    server_override = create_server(cfg_override, engine=engine)
+    server_override.server_close()

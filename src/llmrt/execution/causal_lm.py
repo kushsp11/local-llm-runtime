@@ -200,6 +200,8 @@ class CausalLM:
         self.total_generated_tokens: int = 0
         self.prefill_latency_s: float = 0.0
         self.decode_latency_s: float = 0.0
+        self.last_generated_token_ids: list[int] = []
+        self.last_speculative_engine: Any | None = None
 
     # ------------------------------------------------------------------
     # Weight buffer retrieval
@@ -693,6 +695,7 @@ class CausalLM:
             # Step the final token so cache length == P + G
             x_fin = self.embed(first_token)
             self.multi_layer_decoder.step(x_fin, self._backend)
+            self.last_generated_token_ids = list(generated_ids)
             self.total_generated_tokens += len(generated_ids)
             return generated_ids
 
@@ -713,6 +716,7 @@ class CausalLM:
             x_last = self.embed(generated_ids[-1])
             self.multi_layer_decoder.step(x_last, self._backend)
 
+        self.last_generated_token_ids = list(generated_ids)
         self.total_generated_tokens += len(generated_ids)
         return generated_ids
 
@@ -807,6 +811,7 @@ class CausalLM:
         if first_token in stop_set or max_new_tokens == 1:
             x_fin = self.embed(first_token)
             self.multi_layer_decoder.step(x_fin, self._backend)
+            self.last_generated_token_ids = list(generated_ids)
             self.total_generated_tokens += 1
             if first_token not in stop_set:
                 chunk = detok.add_token(first_token)
@@ -848,6 +853,7 @@ class CausalLM:
             x_last = self.embed(generated_ids[-1])
             self.multi_layer_decoder.step(x_last, self._backend)
 
+        self.last_generated_token_ids = list(generated_ids)
         self.total_generated_tokens += len(generated_ids)
 
     def generate_speculative_stream(
@@ -896,6 +902,7 @@ class CausalLM:
         if first_token in stop_set or max_new_tokens == 1:
             x_fin = self.embed(first_token)
             self.multi_layer_decoder.step(x_fin, self._backend)
+            self.last_generated_token_ids = list(generated_ids)
             self.total_generated_tokens += 1
             if first_token not in stop_set:
                 chunk = detok.add_token(first_token)
@@ -915,6 +922,7 @@ class CausalLM:
             config=spec_cfg,
             draft_model=draft_model,
         )
+        self.last_speculative_engine = spec_engine
 
         full_sequence = prompt_ids + generated_ids
 
@@ -956,6 +964,7 @@ class CausalLM:
         if final_chunk:
             yield final_chunk
 
+        self.last_generated_token_ids = list(generated_ids)
         self.total_generated_tokens += len(generated_ids)
 
 

@@ -48,6 +48,7 @@ class ServerConfig:
     speculative: bool = False
     speculative_k: int = 4
     api_key: str | None = None
+    allow_unauthenticated: bool = False
     cors_allowed_origins: list[str] | None = None
     enable_attention_sink: bool = True
     sink_tokens: int = 4
@@ -1519,6 +1520,12 @@ def create_server(
     engine: LLMRTEngine | None = None,
 ) -> http.server.ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer instance."""
+    if config.host not in ("127.0.0.1", "localhost", "::1") and not config.api_key and not config.allow_unauthenticated:
+        raise ValueError(
+            f"Binding server to non-loopback interface '{config.host}' without authentication is prohibited for security. "
+            f"Please specify an api_key or pass allow_unauthenticated=True to explicitly permit open network access."
+        )
+
     if engine is None:
         engine = LLMRTEngine(config=config)
 

@@ -190,6 +190,7 @@ def main() -> None:
     serve_cmd.add_argument("--window-size", type=int, default=2048, help="Sliding window size in tokens")
     serve_cmd.add_argument("--repetition-penalty", type=float, default=1.15, help="Repetition penalty factor")
     serve_cmd.add_argument("--api-key", type=str, default=None, help="Optional API key for Bearer auth (or set LLMRT_API_KEY)")
+    serve_cmd.add_argument("--allow-unauthenticated", action="store_true", default=False, help="Explicitly permit binding to external network interfaces without an API key (insecure)")
     serve_cmd.add_argument("--open-browser", action="store_true", help="Automatically open Web UI in browser on launch")
 
     ui_cmd = sub.add_parser("ui", help="Launch local Web UI & API server in browser")
@@ -210,6 +211,7 @@ def main() -> None:
     ui_cmd.add_argument("--no-open", dest="open_browser", action="store_false", default=True, help="Do not open browser automatically")
     ui_cmd.add_argument("--repetition-penalty", type=float, default=1.15, help="Repetition penalty factor")
     ui_cmd.add_argument("--api-key", type=str, default=None, help="Optional API key for Bearer auth")
+    ui_cmd.add_argument("--allow-unauthenticated", action="store_true", default=False, help="Explicitly permit binding to external network interfaces without an API key (insecure)")
 
     pull_cmd = sub.add_parser("pull", help="Download compatible model from Hugging Face Hub")
     pull_cmd.add_argument("repo_id", type=str, help="Hugging Face repo ID (e.g. mlx-community/Llama-3.2-3B-Instruct-4bit)")
@@ -455,6 +457,7 @@ def main() -> None:
             sliding_window_size=args.window_size,
             repetition_penalty=getattr(args, "repetition_penalty", 1.15),
             api_key=args.api_key or os.getenv("LLMRT_API_KEY"),
+            allow_unauthenticated=getattr(args, "allow_unauthenticated", False),
             lazy_load=lazy_load,
         )
         open_browser = getattr(args, "open_browser", False) if args.command == "ui" else False

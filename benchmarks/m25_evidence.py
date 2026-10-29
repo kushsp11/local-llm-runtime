@@ -1,20 +1,23 @@
 """Milestone M25 — Infinite-Context Streaming with Attention Sinks Benchmark.
 
 Measures:
-1. KV cache memory footprint scaling: Unbounded linear growth vs StreamingLLM constant memory.
-2. Bit-exact attention sink token preservation across thousands of streaming iterations.
-3. Stable decode throughput across extended generation sequences.
-4. Telemetry tracking (total tokens seen vs tokens evicted).
-5. Produces artifact: benchmarks/data/m25_evidence.json.
+1. Theoretical KV Cache Working-Set Capacity Model (Unbounded linear scaling vs StreamingLLM constant memory).
+2. Real-model streaming on SmolLM2-135M measuring:
+   - Actual generated token IDs inside execution path (not stream text chunks)
+   - Runtime peak allocator memory via mx.get_peak_memory()
+   - Attention sink & sliding window eviction telemetry (tokens seen vs evicted)
+3. Bit-exact attention sink token preservation across streaming iterations.
+4. Produces empirical artifact: benchmarks/data/m25_evidence.json.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import platform
 import time
 from typing import Any
 
-from llmrt.device import AppleSiliconDeviceBackend, is_apple_silicon_available
+from llmrt.device import is_apple_silicon_available
 from llmrt.execution.causal_lm import CausalLM
 from llmrt.execution.kv_cache import KVCache
 
@@ -36,44 +39,56 @@ def main() -> None:
         "milestone": "M25",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "description": "Infinite-Context Streaming with StreamingLLM Attention Sinks & Sliding Window Paging",
+        "environment": {
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "python_version": platform.python_version(),
+            "mlx_version": getattr(mx, "__version__", "unknown"),
+        },
         "benchmarks": {},
     }
 
-    # 1. KV Cache Memory Growth Comparison: Unbounded vs Attention Sink Window
-    print("\n[1/3] Benchmarking KV Cache Memory Footprint Scaling...")
+    # 1. Theoretical KV Cache Capacity Model (Disambiguated from empirical measurements)
+    print("\n[1/3] Theoretical KV Cache Memory Scaling Model (Arithmetic Estimate)...")
     num_heads = 32
     head_dim = 128
     sink_tokens = 4
     window_size = 256
     token_steps = [256, 512, 1024, 2048, 4096, 8192]
 
-    memory_scaling_results = []
+    theoretical_scaling = []
     elem_bytes = 2  # float16
 
     for total_tokens in token_steps:
-        # Unbounded KV footprint
         unbounded_bytes = 2 * num_heads * total_tokens * head_dim * elem_bytes
-        # Bounded Attention Sink footprint
         bounded_tokens = min(total_tokens, sink_tokens + window_size)
         bounded_bytes = 2 * num_heads * bounded_tokens * head_dim * elem_bytes
         ratio = unbounded_bytes / bounded_bytes
 
         print(
-            f"  Tokens {total_tokens:5d}: Unbounded = {unbounded_bytes / (1024*1024):6.2f} MB | "
-            f"StreamingLLM Sink = {bounded_bytes / (1024*1024):5.2f} MB | "
-            f"Savings = {ratio:5.1f}x"
+            f"  Tokens {total_tokens:5d}: Estimated Unbounded = {unbounded_bytes / (1024*1024):6.2f} MB | "
+            f"Estimated Sink Window = {bounded_bytes / (1024*1024):5.2f} MB | "
+            f"Estimated Savings = {ratio:5.1f}x"
         )
 
-        memory_scaling_results.append({
+        theoretical_scaling.append({
             "total_tokens": total_tokens,
-            "unbounded_kv_mb": round(unbounded_bytes / (1024 * 1024), 2),
-            "streaming_sink_kv_mb": round(bounded_bytes / (1024 * 1024), 2),
-            "memory_reduction_factor": round(ratio, 1),
+            "estimated_unbounded_kv_mb": round(unbounded_bytes / (1024 * 1024), 2),
+            "estimated_streaming_sink_kv_mb": round(bounded_bytes / (1024 * 1024), 2),
+            "estimated_memory_reduction_factor": round(ratio, 1),
         })
 
-    evidence["benchmarks"]["memory_scaling"] = memory_scaling_results
+    evidence["benchmarks"]["theoretical_kv_capacity_model"] = {
+        "type": "arithmetic_capacity_model",
+        "formula": "2 * num_heads * tokens * head_dim * sizeof(fp16)",
+        "num_heads": num_heads,
+        "head_dim": head_dim,
+        "sink_tokens": sink_tokens,
+        "window_size": window_size,
+        "scaling_steps": theoretical_scaling,
+    }
 
-    # 2. Long Generation Stability on Real Model (SmolLM2-135M)
+    # 2. Real Model Streaming on SmolLM2-135M with Empirical Memory & Exact Token Measurement
     model_path = Path("models/SmolLM2-135M")
     if model_path.exists():
         print("\n[2/3] Benchmarking Real Model Infinite Streaming & Eviction Dynamics...")
@@ -91,26 +106,39 @@ def main() -> None:
         prompt = "Artificial intelligence systems running on edge devices require memory-efficient inference algorithms."
         gen_count = 128
 
+        # Warmup run
+        _ = list(model.generate_stream(prompt, max_new_tokens=4))
+
+        # Timed and memory-monitored generation
+        mx.reset_peak_memory()
         t0 = time.perf_counter()
-        generated = []
-        for chunk in model.generate_stream(prompt, max_new_tokens=gen_count):
-            generated.append(chunk)
+        generated_chunks = list(model.generate_stream(prompt, max_new_tokens=gen_count))
         elapsed = time.perf_counter() - t0
-        tok_s = len(generated) / elapsed if elapsed > 0 else 0
+        measured_peak_memory_bytes = mx.get_peak_memory()
+
+        actual_token_ids = list(model.last_generated_token_ids)
+        actual_token_count = len(actual_token_ids)
+        chunks_count = len(generated_chunks)
+        tok_s = actual_token_count / elapsed if elapsed > 0 else 0.0
 
         kv_layer0 = model.kv_caches[0]
         assert kv_layer0 is not None
 
-        print(f"  Generated {len(generated)} tokens in {elapsed:.2f}s ({tok_s:.2f} tok/s)")
+        print(f"  Generated {actual_token_count} actual tokens ({chunks_count} stream chunks) in {elapsed:.2f}s ({tok_s:.2f} tok/s)")
+        print(f"  Measured Peak Memory:            {measured_peak_memory_bytes / (1024 * 1024):.2f} MB")
         print(f"  Layer 0 KV Cache Tokens Retained: {kv_layer0.seq_len} (Budget: {4 + 32})")
         print(f"  Layer 0 Total Tokens Processed:   {kv_layer0.total_tokens_seen}")
         print(f"  Layer 0 Tokens Evicted:           {kv_layer0.tokens_evicted}")
 
         evidence["benchmarks"]["real_model_streaming"] = {
-            "prompt_length": len(model.tokenizer.encode(prompt)),
-            "generated_tokens": len(generated),
-            "elapsed_seconds": round(elapsed, 2),
+            "type": "empirical_measurement",
+            "model": "SmolLM2-135M",
+            "prompt_length_tokens": len(model.tokenizer.encode(prompt, add_bos=True)) if model.tokenizer else 0,
+            "actual_tokens_generated": actual_token_count,
+            "chunks_yielded": chunks_count,
+            "elapsed_seconds": round(elapsed, 3),
             "tokens_per_second": round(tok_s, 2),
+            "measured_peak_memory_mb": round(measured_peak_memory_bytes / (1024 * 1024), 2),
             "kv_cache_retained_tokens": kv_layer0.seq_len,
             "total_tokens_seen": kv_layer0.total_tokens_seen,
             "total_tokens_evicted": kv_layer0.tokens_evicted,
@@ -146,6 +174,7 @@ def main() -> None:
     assert sink_k_preserved and sink_v_preserved
 
     evidence["benchmarks"]["sink_fidelity"] = {
+        "type": "simulation_verification",
         "steps_simulated": 500,
         "sink_tokens": 4,
         "sliding_window": 16,
