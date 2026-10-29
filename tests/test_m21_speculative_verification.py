@@ -74,7 +74,35 @@ def test_empty_draft_fallback() -> None:
     assert res.bonus_token is None
     assert res.num_accepted == 1
     assert res.total_emitted == 1
-    assert engine.telemetry["total_accepted_tokens"] == 1
+    assert engine.telemetry["total_emitted_tokens"] == 1
+    assert engine.telemetry["total_accepted_tokens"] == 0  # Fallback emission is not a draft token
     assert engine.telemetry["total_target_decode_steps"] == 1
     assert engine.tokens_per_target_decode_step == 1.0
     assert engine.tokens_per_target_forward == 1.0
+    assert engine.overall_acceptance_rate == 0.0
+
+
+def test_fallback_does_not_inflate_subsequent_acceptance_rate() -> None:
+    # 1. Fallback step: empty draft -> 1 fallback token emitted
+    model = MockTargetModel({10: 20, 20: 30, 30: 99})
+    engine = SpeculativeEngine(target_model=model, config=SpeculativeConfig(draft_k=2))
+
+    res1 = engine.verify_step([1, 10], [])
+    assert res1.total_emitted == 1
+    assert engine.telemetry["total_emitted_tokens"] == 1
+    assert engine.telemetry["total_accepted_tokens"] == 0
+    assert engine.overall_acceptance_rate == 0.0
+
+    # 2. Subsequent draft step with 2 candidates: [30, 40]
+    # Model: 20 -> 30 (matches), 30 -> 99 (rejects candidate 40, accepts replacement 99)
+    res2 = engine.verify_step([1, 10, 20], [30, 40])
+    assert res2.accepted_tokens == [30, 99]
+    assert res2.num_accepted == 2
+    assert res2.total_emitted == 2
+    # Total draft tokens: 2. Total accepted: 2.
+    # Acceptance rate must be exactly 1.0 (100%), NOT inflated to 150% by the earlier fallback!
+    assert engine.telemetry["total_draft_tokens"] == 2
+    assert engine.telemetry["total_accepted_tokens"] == 2
+    assert engine.overall_acceptance_rate == 1.0
+    assert engine.telemetry["total_emitted_tokens"] == 3
+    assert engine.tokens_per_target_decode_step == 1.0

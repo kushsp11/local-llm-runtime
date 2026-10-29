@@ -111,6 +111,7 @@ class SpeculativeEngine:
             "total_accepted_tokens": 0,
             "total_rejected_tokens": 0,
             "total_bonus_tokens": 0,
+            "total_emitted_tokens": 0,
             "total_verification_steps": 0,
             "total_target_decode_steps": 0,
             "total_draft_time_ms": 0.0,
@@ -126,15 +127,15 @@ class SpeculativeEngine:
     def tokens_per_target_decode_step(self) -> float:
         """Average tokens emitted per individual target decode step."""
         steps = self.telemetry["total_target_decode_steps"]
-        total_tokens = self.telemetry["total_accepted_tokens"] + self.telemetry["total_bonus_tokens"]
-        return total_tokens / float(steps) if steps > 0 else 1.0
+        emitted = self.telemetry["total_emitted_tokens"]
+        return emitted / float(steps) if steps > 0 else 1.0
 
     @property
     def tokens_per_target_forward(self) -> float:
         """Average tokens emitted per verification iteration."""
         steps = self.telemetry["total_verification_steps"]
-        total_tokens = self.telemetry["total_accepted_tokens"] + self.telemetry["total_bonus_tokens"]
-        return total_tokens / float(steps) if steps > 0 else 1.0
+        emitted = self.telemetry["total_emitted_tokens"]
+        return emitted / float(steps) if steps > 0 else 1.0
 
     def propose_draft(self, sequence: Sequence[int]) -> list[int]:
         """Propose candidate tokens according to configured strategy."""
@@ -184,7 +185,7 @@ class SpeculativeEngine:
             # Fallback: single greedy decode step on current token
             next_token, _ = self.target_model.decode_step(current_sequence[-1])
             self.telemetry["total_target_decode_steps"] += 1
-            self.telemetry["total_accepted_tokens"] += 1
+            self.telemetry["total_emitted_tokens"] += 1
             elapsed_ms = (time.perf_counter() - t0_verify) * 1000.0
             self.telemetry["total_verify_time_ms"] += elapsed_ms
             return SpeculativeStepResult(
@@ -216,6 +217,7 @@ class SpeculativeEngine:
 
         # Sequentially verify with target model's decoders
         # Candidate i is verified using hidden state computed from candidate i-1
+        all_drafts_accepted = True
         curr_token = current_sequence[-1]
         for i, candidate in enumerate(draft_candidates):
             target_next, _ = self.target_model.decode_step(curr_token)
@@ -229,24 +231,26 @@ class SpeculativeEngine:
             else:
                 # Candidate rejected! Target model's own token is accepted instead
                 accepted.append(target_next)
+                all_drafts_accepted = False
                 break
 
         # If all K draft candidates were accepted and didn't hit EOS, generate bonus token
-        if len(accepted) == len(draft_candidates) and (accepted[-1] not in eos_set):
+        if all_drafts_accepted and len(accepted) == len(draft_candidates) and (accepted[-1] not in eos_set):
             bonus_token, _ = self.target_model.decode_step(accepted[-1])
             self.telemetry["total_target_decode_steps"] += 1
+
+        total_emitted = len(accepted) + (1 if bonus_token is not None else 0)
+        rate = len(accepted) / float(len(draft_candidates)) if draft_candidates else 1.0
 
         elapsed_ms = (time.perf_counter() - t0_verify) * 1000.0
         self.telemetry["total_verify_time_ms"] += elapsed_ms
         self.telemetry["total_accepted_tokens"] += len(accepted)
+        self.telemetry["total_emitted_tokens"] += total_emitted
         matching_accepted = sum(1 for c, a in zip(draft_candidates, accepted) if c == a)
         rejected = len(draft_candidates) - matching_accepted
         self.telemetry["total_rejected_tokens"] += rejected
         if bonus_token is not None:
             self.telemetry["total_bonus_tokens"] += 1
-
-        total_emitted = len(accepted) + (1 if bonus_token is not None else 0)
-        rate = len(accepted) / float(len(draft_candidates)) if draft_candidates else 1.0
 
         return SpeculativeStepResult(
             draft_tokens=draft_candidates,
