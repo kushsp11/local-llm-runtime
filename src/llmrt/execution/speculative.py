@@ -191,9 +191,9 @@ class SpeculativeEngine:
             return SpeculativeStepResult(
                 draft_tokens=[],
                 accepted_tokens=[next_token],
-                num_accepted=1,
+                num_accepted=0,
                 total_emitted=1,
-                acceptance_rate=1.0,
+                acceptance_rate=0.0,
                 verify_latency_ms=elapsed_ms,
             )
 

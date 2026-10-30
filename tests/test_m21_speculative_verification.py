@@ -78,8 +78,9 @@ def test_empty_draft_fallback() -> None:
 
     assert res.accepted_tokens == [20]
     assert res.bonus_token is None
-    assert res.num_accepted == 1
+    assert res.num_accepted == 0  # No draft candidates, so zero accepted drafts
     assert res.total_emitted == 1
+    assert res.acceptance_rate == 0.0
     assert engine.telemetry["total_emitted_tokens"] == 1
     assert engine.telemetry["total_accepted_tokens"] == 0  # Fallback emission is not a draft token
     assert engine.telemetry["total_target_decode_steps"] == 1
