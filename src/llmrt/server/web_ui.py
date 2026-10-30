@@ -1811,12 +1811,6 @@ for chunk in stream:
         // Suppress network polling errors
       }
     }
-          updateBenchmarkModelTag();
-        }
-      } catch (e) {
-        // Suppress network polling errors
-      }
-    }
 
     function switchHubTab(tabId) {
       document.querySelectorAll('#main-view-downloads .tab-btn').forEach(b => b.classList.remove('active'));
@@ -2565,42 +2559,6 @@ for chunk in stream:
           pollTelemetry();
 
           appendNotice('assistant', `✅ <strong>${data.model}</strong> loaded successfully with ${budgetGb.toFixed(1)} GB device memory limit. You can now chat, run benchmarks, or connect a client that uses the supported tool-call APIs.`);
-          setTimeout(() => {
-            loadBtn.disabled = false;
-            updateLoadedState(true, data.model, budgetGb);
-            loadDiscoveredModels();
-          }, 1200);
-        } else {
-          const errText = (data && data.error && data.error.message) || data.message || 'Unknown error occurred while loading';
-          alert('Error loading model:\\n\\n' + errText);
-          appendNotice('assistant', `❌ <strong>Load Failed:</strong> ${errText}`);
-          loadBtn.innerHTML = originalText;
-          loadBtn.disabled = false;
-          unloadBtn.disabled = !isModelLoaded;
-        }
-      } catch (e) {
-        alert('Network error loading model: ' + e);
-        loadBtn.innerHTML = originalText;
-        loadBtn.disabled = false;
-        unloadBtn.disabled = !isModelLoaded;
-      }
-    }
-
-      try {
-        const res = await fetch('/api/models/load', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await res.json();
-        if (res.ok && data.status === 'ok') {
-          loadBtn.innerHTML = '✅ Model Loaded!';
-          activeLoadedPath = selectedModelPath;
-          updateLoadedState(true, data.model, budgetGb);
-          updateBenchmarkModelTag();
-          pollTelemetry();
-
-          appendNotice('assistant', `✅ <strong>${data.model}</strong> loaded successfully with ${budgetGb.toFixed(1)} GB RAM limit. You can now chat or run benchmarks!`);
           setTimeout(() => {
             loadBtn.disabled = false;
             updateLoadedState(true, data.model, budgetGb);
