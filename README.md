@@ -4,7 +4,7 @@ Run capable open-weight language models locally when they don’t fit in availab
 
 `llmrt` coordinates **NVMe SSD, Host RAM, and Accelerator Memory into a single active memory hierarchy**. Instead of requiring entire multi-billion parameter models to fit inside GPU VRAM or unified memory upfront, `llmrt` streams weights on demand, predicts upcoming tensor requirements via execution DAG analysis, and pipelines weight transfers concurrently with tensor compute.
 
-The runtime is designed with a **portable architecture** and features an optimized, first-class hardware backend for **Apple Silicon (MLX & Metal unified memory)**, with automatic simulation fallback for non-Apple environments and testing.
+The runtime is designed with a **modular architecture** where the storage hierarchy, prefetching, and memory management are portable, with execution currently targeting **Apple Silicon (MLX & Metal unified memory)** as its primary hardware backend. A CPU-based `SimulatedDeviceBackend` is included for testing and validation, but production model inference currently requires Apple Silicon.
 
 ---
 
@@ -17,10 +17,10 @@ When running models locally, available accelerator memory is often the hard bott
 `llmrt` solves this with an execution-aware storage and memory pipeline:
 - **Hierarchical Tiering**: Automatically tiers tensor data across fast storage (NVMe SSD), host RAM cache (`ByteLRUCache`), and accelerator device memory (`DeviceCache`).
 - **Execution-Aware Prefetching**: Uses model graph dependencies to prefetch upcoming weight tensors while current layers compute, hiding I/O transfer latency.
-- **Dynamic Eviction Under Hard Budgets**: Safely evicts finished weights to adhere strictly to user-specified memory limits (e.g. `--budget-gb 2.0`), avoiding OOMs.
+- **Dynamic Eviction Under Hard Budgets**: Safely evicts finished weights to adhere strictly to user-specified device memory limits (e.g. `--budget-gb 2.0`), avoiding OOMs.
 - **MoE Expert Streaming & Quantization**: Dynamically routes and streams active Mixture-of-Experts weights on demand, complemented by group-wise INT4/INT8 weight quantization.
 - **Speculative & Long-Context Acceleration**: Integrated n-gram prompt-lookup speculative decoding, tiled chunked attention, and StreamingLLM attention sinks for bounded KV memory over infinite token streams.
-- **Drop-in OpenAI & Anthropic Server**: Out-of-the-box support for client tools (OpenAI Chat API, Claude Code, ChatGPT apps) with an interactive web benchmark and chat dashboard.
+- **Drop-in OpenAI & Anthropic Server**: Provides standard endpoints (`/v1/chat/completions` and `/v1/messages`) for client integrations and developer tooling (e.g., Claude Code), paired with an interactive browser dashboard.
 
 ---
 
@@ -39,12 +39,24 @@ source .venv/bin/activate
 pip install -e .
 ```
 
-### 2. Run Inference Under a Strict Memory Budget
+### 2. Download a Model (Optional)
 
-Run text generation on an open model with an explicit device memory cap (e.g., 2 GB):
+You can download any supported Safetensors model from Hugging Face Hub using the built-in `pull` command:
 
 ```bash
-# Generate text within a 2.0 GB memory envelope
+# Download SmolLM2-135M to models/SmolLM2-135M
+llmrt pull HuggingFaceTB/SmolLM2-135M --dest models/SmolLM2-135M
+
+# Or download a larger instructed model
+llmrt pull mlx-community/Llama-3.2-3B-Instruct --dest models/Llama-3.2-3B-Instruct
+```
+
+### 3. Run Inference Under a Strict Device Memory Budget
+
+Run text generation on an open model with an explicit device memory limit (e.g., 2 GB device budget, with optional independent `--kv-budget-mb` for KV caching):
+
+```bash
+# Generate text within a 2.0 GB device memory budget
 llmrt generate \
     --model models/SmolLM2-135M \
     --prompt "Explain quantum entanglement in simple terms:" \
@@ -64,19 +76,21 @@ llmrt generate \
     --max-tokens 150
 ```
 
-### 3. Launch Local Server & Interactive Web UI
+### 4. Launch Local Server & Interactive Web UI
 
-`llmrt` includes a local server compatible with both OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`):
+`llmrt` includes a local server implementing OpenAI-compatible (`/v1/chat/completions`) and Anthropic-compatible (`/v1/messages`) endpoints:
 
 ```bash
-# Start server with Web UI on loopback
-llmrt serve --budget-gb 4.0 --open-browser
+# Start server on loopback (default: http://127.0.0.1:8000)
+llmrt serve --budget-gb 4.0
+
+# Or launch the server and automatically open the Web UI in your default browser:
+llmrt ui --budget-gb 4.0 --open-browser
 ```
 
-To configure Claude Code or OpenAI-compatible tools against `llmrt`:
+To configure Claude Code against `llmrt`:
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
-export OPENAI_BASE_URL="http://127.0.0.1:8000/v1"
 ```
 
 ---
@@ -137,9 +151,9 @@ export OPENAI_BASE_URL="http://127.0.0.1:8000/v1"
    - Sequential prefetching assumes model weights are laid out in execution order. In complex architectures (branching, skip connections, MoE routing, residual joins), physical layout differs from execution order. Execution-aware prefetch retrieves only tensors required by upcoming graph nodes.
 3. **Cache Headroom Budgeting**:
    - Prefetch candidate queues are constrained by available cache budget, preventing excessive lookahead from evicting tensors before they are consumed.
-4. **Backend Portability**:
-   - Primary acceleration target: **Apple Silicon** via `AppleSiliconDeviceBackend` and MLX Metal compute.
-   - Portable execution: `SimulatedDeviceBackend` allows development, CI test suites, and CPU verification to run deterministically across platforms.
+4. **Backend Architecture & Target Hardware**:
+   - Hardware acceleration: **Apple Silicon** via `AppleSiliconDeviceBackend` and MLX Metal compute.
+   - Simulation & validation: `SimulatedDeviceBackend` enables pipeline logic, CI test suites, and mock tensor flow validation across environments, while real end-to-end model inference currently runs on Apple Silicon.
 
 ---
 
@@ -150,7 +164,7 @@ export OPENAI_BASE_URL="http://127.0.0.1:8000/v1"
 - **Group-wise Quantization**: INT4 and INT8 weight packing and dequantization kernels reduce memory bandwidth and working set size.
 - **Speculative Decoding**: Prompt-lookup drafter proposes $K$-token candidate sequences verified sequentially with target decoders for 1.3–2.0× speedups.
 - **Attention Sinks & Tiled Attention**: StreamingLLM preservation and tiled attention prevent KV-cache explosion during extended contexts.
-- **OpenAI & Anthropic Compatible API**: Direct support for `/v1/chat/completions`, `/v1/messages`, server-sent event (SSE) streaming, and browser dashboard.
+- **OpenAI & Anthropic Compatible API**: Direct support for `/v1/chat/completions`, `/v1/messages`, and server-sent event (SSE) streaming for developer tools and the browser UI.
 
 ---
 
