@@ -927,13 +927,21 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             "hit_rate_pct": 100.0,
         }
 
-        if is_loaded and hasattr(self.engine.model, "memory_stats"):
+        if is_loaded:
             try:
-                ms = self.engine.model.memory_stats()
-                kv_resident = ms.get("kv_resident_bytes", 0)
-                kv_info["resident_mb"] = round(kv_resident / (1024 ** 2), 1)
-                kv_pending_evict = ms.get("kv_pending_evict_bytes", 0)
-                kv_info["paged_mb"] = round(kv_pending_evict / (1024 ** 2), 1)
+                ms = None
+                if hasattr(self.engine.model, "memory_stats"):
+                    raw = getattr(self.engine.model, "memory_stats")
+                    ms = raw() if callable(raw) else raw
+                elif hasattr(self.engine.model, "kv_stats"):
+                    raw = getattr(self.engine.model, "kv_stats")
+                    ms = raw() if callable(raw) else raw
+
+                if isinstance(ms, dict):
+                    kv_resident = ms.get("kv_resident_bytes", 0)
+                    kv_info["resident_mb"] = round(kv_resident / (1024 ** 2), 1)
+                    kv_pending_evict = ms.get("kv_pending_evict_bytes", 0)
+                    kv_info["paged_mb"] = round(kv_pending_evict / (1024 ** 2), 1)
             except Exception:
                 pass
 

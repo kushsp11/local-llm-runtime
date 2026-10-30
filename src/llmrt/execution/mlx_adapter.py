@@ -34,15 +34,43 @@ class MLXModelAdapter:
             logger.info("Loading MLX model via MLXModelAdapter from %s", self.model_path)
             self.model, self.tokenizer = mlx_lm.load(self.model_path)
 
-        # Inspect model config for metadata
+        # Inspect model config for metadata and estimate KV cache footprint
         self.is_moe = False
+        self._bytes_per_kv_token = 0
+        self.last_kv_tokens = 0
+        self.last_kv_bytes = 0
         try:
-            cfg = getattr(self.model, "config", None)
+            cfg = getattr(self.model, "config", None) or getattr(self.model, "args", None)
             if cfg is not None:
                 if getattr(cfg, "num_experts", 0) > 1 or getattr(cfg, "num_local_experts", 0) > 1:
                     self.is_moe = True
+                n_layers = getattr(cfg, "num_hidden_layers", getattr(cfg, "n_layers", 28))
+                n_kv_heads = getattr(cfg, "num_key_value_heads", getattr(cfg, "n_kv_heads", None))
+                if n_kv_heads is None:
+                    n_kv_heads = getattr(cfg, "num_attention_heads", getattr(cfg, "n_heads", 16))
+                head_dim = getattr(cfg, "head_dim", None)
+                if head_dim is None:
+                    hidden = getattr(cfg, "hidden_size", getattr(cfg, "dim", 2048))
+                    n_heads = getattr(cfg, "num_attention_heads", getattr(cfg, "n_heads", 16))
+                    head_dim = hidden // n_heads if n_heads else 128
+                # 2 for key + value, float16 (2 bytes per weight)
+                self._bytes_per_kv_token = 2 * n_layers * n_kv_heads * head_dim * 2
         except Exception:
             pass
+
+    @property
+    def kv_stats(self) -> dict[str, Any]:
+        return {
+            "kv_budget_bytes": None,
+            "kv_allocated_bytes": self.last_kv_bytes,
+            "kv_resident_bytes": self.last_kv_bytes,
+            "kv_pending_evict_bytes": 0,
+            "kv_tokens_cached": self.last_kv_tokens,
+        }
+
+    @property
+    def memory_stats(self) -> dict[str, Any]:
+        return self.kv_stats
 
     @classmethod
     def from_pretrained(cls, model_path: str | Path, **kwargs: Any) -> "MLXModelAdapter":
@@ -92,6 +120,12 @@ class MLXModelAdapter:
             else None
         )
 
+        prompt_len = self.count_tokens(prompt_text)
+        gen_count = 0
+        self.last_kv_tokens = prompt_len
+        if self._bytes_per_kv_token > 0:
+            self.last_kv_bytes = self.last_kv_tokens * self._bytes_per_kv_token
+
         try:
             stream_gen = mlx_lm.stream_generate(
                 model=self.model,
@@ -104,6 +138,10 @@ class MLXModelAdapter:
 
             for res in stream_gen:
                 self.total_generated_tokens += 1
+                gen_count += 1
+                self.last_kv_tokens = prompt_len + gen_count
+                if self._bytes_per_kv_token > 0:
+                    self.last_kv_bytes = self.last_kv_tokens * self._bytes_per_kv_token
                 text = res.text
                 if getattr(res, "finish_reason", None) == "length" and text.endswith("\ufffd"):
                     text = text.rstrip("\ufffd")
@@ -156,6 +194,8 @@ class MLXModelAdapter:
         """Release underlying model weights and reset Metal peak allocations."""
         self.model = None
         self.tokenizer = None
+        self.last_kv_tokens = 0
+        self.last_kv_bytes = 0
         gc.collect()
         try:
             import mlx.core as mx
