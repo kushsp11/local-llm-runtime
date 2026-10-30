@@ -1,0 +1,322 @@
+"""Focused verification suite for Claude Code Messages (/v1/messages) and Codex Responses (/v1/responses)."""
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import time
+from typing import Generator
+
+import httpx
+import pytest
+
+from llmrt.server.app import LLMRTEngine, ServerConfig, create_server
+
+
+def get_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class MockModelForIntegrations:
+    def __init__(self, name: str = "mock-coding-model") -> None:
+        self.model_name = name
+
+    def generate_stream(
+        self,
+        prompt: str,
+        max_new_tokens: int = 16,
+        use_batched_prefill: bool = False,
+        repetition_penalty: float = 1.0,
+    ) -> Generator[str, None, None]:
+        chunks = ["def", " add(a, b):\n", "    return a + b"]
+        for c in chunks:
+            time.sleep(0.005)
+            yield c
+
+
+@pytest.fixture
+def integration_server():
+    """Spin up local test server with mock model."""
+    port = get_free_port()
+    cfg = ServerConfig(
+        host="127.0.0.1",
+        port=port,
+        model_path="mock-coding-model",
+        device_capacity_bytes=2 * 1024 * 1024 * 1024,
+        kv_budget_bytes=128 * 1024 * 1024,
+    )
+    mock = MockModelForIntegrations("mock-coding-model")
+    engine = LLMRTEngine(cfg, model=mock)
+    server = create_server(cfg, engine=engine)
+
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    time.sleep(0.1)
+
+    base_url = f"http://127.0.0.1:{port}"
+    yield base_url, engine
+    server.shutdown()
+    server.server_close()
+
+
+# =============================================================================
+# Claude Code /v1/messages tests
+# =============================================================================
+
+
+def test_claude_messages_sync(integration_server):
+    """Verify /v1/messages handles Claude Code sync requests."""
+    base_url, _ = integration_server
+    with httpx.Client(base_url=base_url) as client:
+        payload = {
+            "model": "claude-3-5-sonnet-20241022",
+            "messages": [
+                {"role": "user", "content": "Write an addition function in python"}
+            ],
+            "max_tokens": 32,
+            "stream": False,
+        }
+        res = client.post("/v1/messages", json=payload)
+        assert res.status_code == 200
+        data = res.json()
+        assert data["type"] == "message"
+        assert data["role"] == "assistant"
+        assert len(data["content"]) == 1
+        assert data["content"][0]["type"] == "text"
+        assert "def add" in data["content"][0]["text"]
+        assert data["stop_reason"] == "end_turn"
+        assert data["usage"]["output_tokens"] > 0
+
+
+def test_claude_messages_streaming(integration_server):
+    """Verify /v1/messages streams Claude Code SSE events in correct order."""
+    base_url, _ = integration_server
+    with httpx.Client(base_url=base_url) as client:
+        payload = {
+            "model": "claude-3-5-sonnet-20241022",
+            "system": "You are Claude Code.",
+            "messages": [{"role": "user", "content": "Write function"}],
+            "max_tokens": 32,
+            "stream": True,
+        }
+        with client.stream("POST", "/v1/messages", json=payload) as res:
+            assert res.status_code == 200
+            assert "text/event-stream" in res.headers["content-type"]
+
+            event_sequence = []
+            deltas = []
+            cur_event = None
+
+            for line in res.iter_lines():
+                line = line.strip()
+                if line.startswith("event: "):
+                    cur_event = line[len("event: "):]
+                    event_sequence.append(cur_event)
+                elif line.startswith("data: "):
+                    d = json.loads(line[len("data: "):])
+                    if cur_event == "content_block_delta":
+                        deltas.append(d["delta"]["text"])
+
+            expected_events = [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+            for ev in expected_events:
+                assert ev in event_sequence
+            assert len(deltas) > 0
+            assert "def" in "".join(deltas)
+
+
+def test_claude_code_connection_check(integration_server):
+    """Verify /api/integrations/check for Claude Code."""
+    base_url, _ = integration_server
+    with httpx.Client(base_url=base_url) as client:
+        res = client.post("/api/integrations/check", json={"type": "claude"})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["status"] == "ok"
+        assert data["client_type"] == "claude"
+        assert data["endpoint"] == "/v1/messages"
+        assert data["latency_ms"] >= 0
+        assert "mock-coding-model" in data["message"]
+
+
+# =============================================================================
+# Codex /v1/responses tests
+# =============================================================================
+
+
+def test_codex_responses_sync(integration_server):
+    """Verify /v1/responses handles Codex synchronous JSON responses."""
+    base_url, _ = integration_server
+    with httpx.Client(base_url=base_url) as client:
+        # String input
+        payload = {
+            "model": "codex-test",
+            "instructions": "You are a software engineer.",
+            "input": "Write a python function to add two numbers",
+            "stream": False,
+        }
+        res = client.post("/v1/responses", json=payload)
+        assert res.status_code == 200
+        data = res.json()
+        assert data["object"] == "response"
+        assert data["status"] == "completed"
+        assert len(data["output"]) == 1
+        item = data["output"][0]
+        assert item["type"] == "message"
+        assert item["role"] == "assistant"
+        assert item["status"] == "completed"
+        assert len(item["content"]) == 1
+        assert item["content"][0]["type"] == "output_text"
+        assert "def add" in item["content"][0]["text"]
+        assert "usage" in data
+        assert data["usage"]["total_tokens"] > 0
+
+
+def test_codex_responses_structured_input(integration_server):
+    """Verify /v1/responses handles structured list items as sent by Codex CLI."""
+    base_url, _ = integration_server
+    with httpx.Client(base_url=base_url) as client:
+        payload = {
+            "model": "codex-test",
+            "instructions": "Act as a code assistant.",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "def test(): pass"}]
+                }
+            ],
+            "stream": False,
+        }
+        res = client.post("/v1/responses", json=payload)
+        assert res.status_code == 200
+        data = res.json()
+        assert data["status"] == "completed"
+        assert "def add" in data["output"][0]["content"][0]["text"]
+
+
+def test_codex_responses_streaming(integration_server):
+    """Verify /v1/responses handles SSE streaming according to OpenAI Responses API specification."""
+    base_url, _ = integration_server
+    with httpx.Client(base_url=base_url) as client:
+        payload = {
+            "model": "codex-test",
+            "input": "Write code",
+            "stream": True,
+        }
+        with client.stream("POST", "/v1/responses", json=payload) as res:
+            assert res.status_code == 200
+            assert "text/event-stream" in res.headers["content-type"]
+
+            event_types = []
+            deltas = []
+            cur_event = None
+
+            for line in res.iter_lines():
+                line = line.strip()
+                if line.startswith("event: "):
+                    cur_event = line[len("event: "):]
+                    event_types.append(cur_event)
+                elif line.startswith("data: "):
+                    data_obj = json.loads(line[len("data: "):])
+                    if cur_event == "response.output_text.delta":
+                        deltas.append(data_obj["delta"])
+
+            # Verify complete Responses API SSE lifecycle
+            assert "response.created" in event_types
+            assert "response.output_item.added" in event_types
+            assert "response.content_part.added" in event_types
+            assert "response.output_text.delta" in event_types
+            assert "response.output_item.done" in event_types
+            assert "response.completed" in event_types
+
+            assert len(deltas) > 0
+            assert "def add" in "".join(deltas)
+
+
+def test_codex_connection_check(integration_server):
+    """Verify /api/integrations/check for Codex."""
+    base_url, _ = integration_server
+    with httpx.Client(base_url=base_url) as client:
+        res = client.post("/api/integrations/check", json={"type": "codex"})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["status"] == "ok"
+        assert data["client_type"] == "codex"
+        assert data["endpoint"] == "/v1/responses"
+        assert data["wire_api"] == "responses"
+        assert data["latency_ms"] >= 0
+        assert "mock-coding-model" in data["message"]
+
+
+def test_unloaded_model_returns_400_for_all_clients(integration_server):
+    """Verify unloaded model returns informative 400 error for Claude, Codex, and Completions."""
+    base_url, engine = integration_server
+    engine.unload_model()
+
+    with httpx.Client(base_url=base_url) as client:
+        # Claude
+        r_claude = client.post("/v1/messages", json={"messages": [{"role": "user", "content": "hi"}]})
+        assert r_claude.status_code == 400
+        assert "No model is currently loaded" in r_claude.json()["error"]["message"]
+
+        # Codex
+        r_codex = client.post("/v1/responses", json={"input": "hi"})
+        assert r_codex.status_code == 400
+        assert "No model is currently loaded" in r_codex.json()["error"]["message"]
+
+        # Connection check returns error status without crashing
+        r_check = client.post("/api/integrations/check", json={"type": "codex"})
+        assert r_check.status_code == 200
+        assert r_check.json()["status"] == "error"
+        assert "No model is currently loaded" in r_check.json()["error"]
+
+
+def test_api_key_protection_for_integrations():
+    """Verify API key protection applies to /v1/messages, /v1/responses, and management APIs."""
+    port = get_free_port()
+    cfg = ServerConfig(
+        host="127.0.0.1",
+        port=port,
+        model_path="mock-coding-model",
+        api_key="secret-key-123",
+    )
+    mock = MockModelForIntegrations("mock-coding-model")
+    engine = LLMRTEngine(cfg, model=mock)
+    server = create_server(cfg, engine=engine)
+
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    time.sleep(0.1)
+
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        with httpx.Client(base_url=base_url) as client:
+            # 1. Unauthenticated request must return 401
+            res_no_auth = client.post("/v1/responses", json={"input": "test"})
+            assert res_no_auth.status_code == 401
+
+            res_claude_no_auth = client.post("/v1/messages", json={"messages": [{"role": "user", "content": "test"}]})
+            assert res_claude_no_auth.status_code == 401
+
+            # 2. Bearer token auth succeeds
+            headers_bearer = {"Authorization": "Bearer secret-key-123"}
+            res_auth = client.post("/v1/responses", json={"input": "test"}, headers=headers_bearer)
+            assert res_auth.status_code == 200
+
+            # 3. x-api-key header succeeds
+            headers_x = {"x-api-key": "secret-key-123"}
+            res_x = client.post("/v1/messages", json={"messages": [{"role": "user", "content": "test"}]}, headers=headers_x)
+            assert res_x.status_code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+

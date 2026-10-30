@@ -20,7 +20,7 @@ When running models locally, available accelerator memory is often the hard bott
 - **Dynamic Eviction Under Hard Budgets**: Safely evicts finished weights to adhere strictly to user-specified device memory limits (e.g. `--budget-gb 2.0`), avoiding OOMs.
 - **MoE Expert Streaming & Quantization**: Dynamically routes and streams active Mixture-of-Experts weights on demand, complemented by group-wise INT4/INT8 weight quantization.
 - **Speculative & Long-Context Acceleration**: Integrated n-gram prompt-lookup speculative decoding, tiled chunked attention, and StreamingLLM attention sinks for bounded KV memory over infinite token streams.
-- **Drop-in OpenAI & Anthropic Server**: Provides standard endpoints (`/v1/chat/completions` and `/v1/messages`) for client integrations and developer tooling (e.g., Claude Code), paired with an interactive browser dashboard.
+- **Local Inference APIs**: Provides OpenAI Chat Completions and Anthropic Messages text endpoints alongside an interactive browser dashboard. Tool-use support for coding agents is still in progress.
 
 ---
 
@@ -76,22 +76,166 @@ llmrt generate \
     --max-tokens 150
 ```
 
-### 4. Launch Local Server & Interactive Web UI
+### 4. Launch Local Server & App-First Web UI
 
-`llmrt` includes a local server implementing OpenAI-compatible (`/v1/chat/completions`) and Anthropic-compatible (`/v1/messages`) endpoints:
+`llmrt` is designed around an **app-first management workflow**. The built-in Web UI is the primary hub for managing local models, inspecting hardware memory breakdown in real-time, configuring per-model engine options, saving profiles, and connecting external developer tools:
 
 ```bash
 # Start server on loopback (default: http://127.0.0.1:8000)
 llmrt serve --budget-gb 4.0
 
 # Or launch the server and automatically open the Web UI in your default browser:
-llmrt ui --budget-gb 4.0 --open-browser
+llmrt ui --budget-gb 4.0
 ```
 
-To configure Claude Code against `llmrt`:
+The server provides:
+- **OpenAI-Compatible Chat Completions**: `POST /v1/chat/completions`
+- **Anthropic Messages API**: `POST /v1/messages` (text and streaming; no `tool_use` support yet)
+- **OpenAI Responses API**: `POST /v1/responses` (text and streaming; no tool-call support yet)
+- **Model & Profile Management REST APIs**: `GET /api/settings`, `POST /api/settings`, `POST /api/profiles/switch`, `POST /api/profiles/save`, `DELETE /api/profiles`, `POST /api/integrations/check`
+
+---
+
+## App-Managed Customization & Settings Profiles
+
+`llmrt` exposes separate runtime budgets to help control memory use and reduce unexpected system paging:
+
+### Memory Budgets Explained
+
+- **Runtime Device Memory Limit (`--budget-gb` / `budget_gb`)**:
+  This is the strict memory ceiling enforced on the **Metal Unified Device Memory** cache for active weights and execution scratch buffers. It is **not** a disk allocation, nor is it your total host system RAM allocation. Weights exceeding this limit are dynamically staged from SSD/RAM and evicted on demand.
+- **KV Cache Budget (`--kv-budget-mb` / `kv_budget_mb`)**:
+  Configured separately in MB (or disabled/unbounded). Manages attention key/value tensors independently of model weights, allowing you to run long contexts with StreamingLLM attention sinks and tiled chunked attention without unbounded growth.
+- **Total System RAM**:
+  Host memory used for the operating system, disk page caches, and `llmrt`'s `ByteLRUCache` host staging layer.
+
+### Per-Model Settings & Customization
+
+The Web UI lets you configure fine-grained settings per model:
+- **Execution Mode**: `adaptive` (auto-tunes based on memory pressure), `pipelined` (asynchronous prefetch overlapped with compute), or `segmented` (layer-by-layer sequential execution for ultra-low memory footprints).
+- **Group-Wise Weight Quantization**: Select `None`, `INT4`, or `INT8` with configurable block sizes (`32`, `64`, `128`) to dramatically reduce memory bandwidth and working set sizes.
+- **Speculative Decoding**: Enable n-gram prompt-lookup drafters with configurable lookahead length ($K$) to achieve 1.3–2.0× faster decoding on conversational or code-completion tasks.
+- **Repetition Penalty**: Tune frequency penalties (e.g. `1.1`) to prevent repetitive degenerate token sequences.
+- **Keep Model Loaded**: Prevent the runtime from automatically unloading the selected model while idle. Individual weights may still be streamed and evicted to honor the device memory limit.
+- **Idle Auto-Unload**: Optionally unload an idle model after $N$ minutes to free memory. It is disabled by default.
+
+### Named Profiles & Persistence
+
+Settings are managed via named profiles (`default` / Balanced, `low_memory`, and `performance`) or custom user profiles:
+- **Precedence Order**: When a model is loaded, settings are resolved using:
+  $$\text{Per-Model Overrides} \longrightarrow \text{Active Profile Defaults} \longrightarrow \text{Global Safe Fallbacks}$$
+- **Atomic Persistence**: Settings and custom profiles persist across server restarts in `~/.llmrt/settings.json` (configurable via `LLMRT_SETTINGS_PATH`).
+- **Load Status Indicator**: The UI header displays the currently loaded model badge, load/unload status dot, and live device vs. KV vs. Mac RAM telemetry. Settings are applied when you load or reload a model; choose whether to persist per-model values.
+
+---
+
+## Developer Tool Integrations
+
+`llmrt` integrates with major AI coding assistants and development tools. Open the **Integrations** modal in the Web UI for one-click setup guides and live connection verification.
+
+> [!IMPORTANT]
+> **Safety Guarantee**: `llmrt` never silently modifies your shell RC files or user configuration files (such as `~/.codex/config.toml` or `~/.continue/config.json`). We display exact, copyable configurations and provide in-app live connection checks so you have complete visibility.
+
+### 1. Claude Code Setup
+
+Claude Code can be pointed at `llmrt` via the Anthropic Messages API (`/v1/messages`). The current endpoint supports text responses and streaming, but not Anthropic `tool_use` blocks, so it is not yet a complete Claude Code agent integration.
+
+Set the environment variable pointing Claude Code to your `llmrt` server:
+
+```bash
+# If using default loopback without API key:
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
+export ANTHROPIC_API_KEY="dummy"
+
+# Launch Claude Code
+claude
+```
+
+If you launched `llmrt` with an API key (`--api-key your-token`):
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
+export ANTHROPIC_API_KEY="your-token"
+claude
 ```
+
+**Model Check**: Click **Test Claude Connection** in the Web UI Integrations modal to verify that the loaded model can generate text. This does not test `tool_use` compatibility or full Claude Code agent behavior.
+
+### 2. OpenAI Codex CLI Setup
+
+OpenAI Codex requires the **OpenAI Responses API** (`/v1/responses` or `/responses`) using `wire_api = "responses"`.
+
+> [!WARNING]
+> Calling `/v1/chat/completions` does **not** work for Codex. `llmrt` implements text responses and streaming on `/v1/responses`. Tool/function-call output and execution are not currently supported, so this is not yet a full Codex coding-agent integration.
+> Furthermore, Codex ignores project-local `.codex/config.toml` files for security. You must add the provider to your user configuration at `~/.codex/config.toml`.
+
+Add the following to your `~/.codex/config.toml`:
+
+```toml
+model = "Qwen2.5-Coder-7B-Instruct"
+model_provider = "llmrt"
+
+[model_providers.llmrt]
+name = "Local LLMRT"
+base_url = "http://127.0.0.1:8000/v1"
+wire_api = "responses"
+
+[profiles.local]
+model_provider = "llmrt"
+```
+
+Then run Codex with your local profile:
+```bash
+codex --profile local
+```
+
+**Model Check**: Click **Test Codex Connection** in the Web UI Integrations modal to verify that the loaded model can generate text. This does not verify tool calling or full Codex CLI compatibility.
+
+### 3. Continue Extension Setup
+
+For the [Continue](https://continue.dev/) extension in VS Code or JetBrains, configure `~/.continue/config.json`:
+
+```json
+{
+  "models": [
+    {
+      "title": "LLMRT Local",
+      "provider": "openai",
+      "model": "Qwen2.5-Coder-7B-Instruct",
+      "apiBase": "http://127.0.0.1:8000/v1"
+    }
+  ]
+}
+```
+
+### 4. ChatGPT Desktop / OpenAI SDK Setup
+
+For tools or scripts using the standard OpenAI Python SDK:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8000/v1",
+    api_key="not-needed-for-localhost"
+)
+
+response = client.chat.completions.create(
+    model="default",
+    messages=[{"role": "user", "content": "Hello!"}],
+    stream=True
+)
+for chunk in response:
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+---
+
+## Compatibility Limits & Honest Capabilities
+
+- **Primary Hardware Backend**: Model execution and Metal kernel operations are optimized for **Apple Silicon** (M1/M2/M3/M4) via MLX. A CPU-based `SimulatedDeviceBackend` is included for testing and validation on non-Mac environments, but production inference requires Apple Silicon.
+- **Model Formats**: Directly loads Hugging Face **Safetensors** models (dense LLaMA, Mistral, Qwen, SmolLM, and sparse MoE architectures). Raw binary `.gguf` formats are not natively loaded; download the Safetensors repository variant instead.
+- **Responses API Scope**: Implements text generation and streaming lifecycle events on `/v1/responses`. Tool/function-call output and execution are not yet supported, so Codex is not a full coding-agent integration.
+- **Device Budget Enforcement**: `llmrt` guarantees active weight tensors adhere to `--budget-gb`. KV-cache memory is allocated separately; enable `--kv-budget-mb` or attention sink streaming for long sessions.
 
 ---
 

@@ -885,10 +885,16 @@ def get_web_ui_html() -> str:
     </div>
 
     <div class="header-actions">
+      <div id="status-model-badge" style="display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 6px; font-size: 0.72rem; background: rgba(148, 163, 184, 0.1); border: 1px solid rgba(148, 163, 184, 0.2);">
+        <span id="model-dot" style="width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; display: inline-block;"></span>
+        <span id="model-status-label" style="font-weight: 600;">Idle / No Model Loaded</span>
+      </div>
       <div id="live-telem-pill" style="display: flex; gap: 8px; align-items: center; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 6px; padding: 4px 10px; font-size: 0.72rem; color: #94a3b8;">
-        <span id="telem-ram">🧠 0.0 / __MAX_RAM_INT__ GB</span>
+        <span id="telem-ram">⚡ Device: 0.0 / 2.0 GB</span>
         <span style="opacity: 0.3;">|</span>
         <span id="telem-kv">📦 KV: 0 MB</span>
+        <span style="opacity: 0.3;">|</span>
+        <span id="telem-sys">🖥️ Mac: __MAX_RAM_INT__ GB</span>
       </div>
       <button class="btn-secondary" onclick="openIntegrationModal()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
@@ -921,61 +927,75 @@ def get_web_ui_html() -> str:
           </button>
         </div>
 
-        <!-- Section 2: Memory & Generation Controls (Simplified Terms) -->
+        <!-- Section 2: Memory & Settings Profiles -->
         <div style="display: flex; flex-direction: column; gap: 10px;">
           <div class="sidebar-section-title">2. Memory & Speed Settings</div>
 
-          <!-- Unified Memory Limit -->
-          <div class="control-group">
+          <!-- Named Profiles Management -->
+          <div class="control-group" style="background: rgba(99, 102, 241, 0.08); padding: 10px; border-radius: 8px; border: 1px solid rgba(99, 102, 241, 0.2);">
             <div class="control-label">
-              <span>RAM Limit (Unified Memory)</span>
-              <span class="control-val" id="budget-gb-val">4.00 GB</span>
+              <span style="font-weight: 600; color: #a5b4fc;">📁 Settings Profile</span>
+              <span id="active-profile-badge" style="font-size: 0.68rem; padding: 2px 6px; background: rgba(99, 102, 241, 0.3); border-radius: 4px; color: #e0e7ff;">default</span>
             </div>
-            <div class="control-help">Mac RAM allocated to model execution (detected __MAX_RAM_INT__ GB physical unified memory).</div>
-            <input type="range" id="budget-gb" min="0.5" max="__MAX_RAM_GB__" step="0.5" value="4.00" oninput="updateBudgetVal(this.value)">
+            <div style="display: flex; gap: 6px; margin-top: 6px;">
+              <select id="profile-select" onchange="switchProfile(this.value)" style="flex: 1; padding: 5px 8px; font-size: 0.76rem; background: rgba(0,0,0,0.35); border: 1px solid var(--card-border); color: #fff; border-radius: 6px;">
+                <option value="default">Balanced (Default)</option>
+                <option value="low_memory">Low Memory (1.0 GB Strict)</option>
+                <option value="performance">High Performance (8.0 GB)</option>
+              </select>
+              <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 8px;" onclick="promptNewProfile()" title="Create New Profile">➕</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 8px;" onclick="saveCurrentProfile()" title="Save Current Profile">💾</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 8px;" onclick="deleteCurrentProfile()" title="Delete Profile">🗑️</button>
+            </div>
+            <div id="profile-desc" style="font-size: 0.68rem; color: var(--text-muted); margin-top: 4px;">Standard balanced settings for streaming</div>
+          </div>
+
+          <!-- Runtime Device Memory Limit -->
+          <div class="control-group">
+            <div class="control-label" title="RAM Limit (Unified Memory)">
+              <span>Runtime Device Memory Limit</span>
+              <span class="control-val" id="budget-gb-val">2.00 GB</span>
+            </div>
+            <div class="control-help">
+              Runtime accelerator device-memory limit (RAM Limit (Unified Memory) ceiling). Model weights and staging buffers are strictly bounded by this limit via dynamic demand streaming and eviction (NOT disk storage or total system RAM).
+            </div>
+            <input type="range" id="budget-gb" min="0.5" max="__MAX_RAM_GB__" step="0.5" value="2.00" oninput="updateBudgetVal(this.value)">
             <div style="display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap;">
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(1.0)">1 GB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(2.0)">2 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(4.0)">4 GB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(8.0)">8 GB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(16.0)">16 GB</button>
-              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(32.0)">32 GB</button>
-              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(__MAX_RAM_GB__)">__MAX_RAM_INT__ GB (Max)</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(__MAX_RAM_GB__)">Max (__MAX_RAM_INT__ GB)</button>
             </div>
           </div>
 
-          <!-- Chat History Context Memory -->
+          <!-- Chat History Memory / KV Budget -->
           <div class="control-group">
-            <div class="control-label">
-              <span>Chat History Memory</span>
+            <div class="control-label" title="Chat History Memory">
+              <span>Chat History Memory (KV Budget)</span>
               <span class="control-val" id="kv-budget-val">256 MB</span>
             </div>
-            <div class="control-help">KV Cache memory allocated for conversation context & chat history.</div>
+            <div class="control-help">
+              Separate KV-cache budget for conversation history and attention key-value states. This is accounted separately from streamed model weights; both use the Mac's unified memory.
+            </div>
             <input type="range" id="kv-budget-mb" min="16.0" max="4096.0" step="16.0" value="256.0" oninput="updateKvVal(this.value)">
             <div style="display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap;">
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(64)">64 MB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(128)">128 MB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(256)">256 MB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(512)">512 MB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(1024)">1 GB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(2048)">2 GB</button>
-              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(4096)">4 GB</button>
             </div>
           </div>
 
-          <!-- Word Variety -->
+          <!-- Execution Mode / Performance Profile -->
           <div class="control-group">
-            <div class="control-label">
-              <span>Word Variety (Anti-Repetition)</span>
-              <span class="control-val" id="rep-penalty-val">1.15</span>
+            <div class="control-label" title="Performance Profile">
+              <span>Performance Profile (Execution Mode)</span>
             </div>
-            <div class="control-help">Prevents the model from repeating words or phrases (1.15 recommended).</div>
-            <input type="range" id="rep-penalty" min="1.0" max="1.4" step="0.05" value="1.15" oninput="updateRepVal(this.value)">
-          </div>
-
-          <!-- Performance Profile -->
-          <div class="control-group">
-            <div class="control-label">
-              <span>Performance Profile</span>
-            </div>
-            <div class="control-help">Weight loading strategy for Apple Silicon GPU:</div>
+            <div class="control-help">Weight loading and staging strategy for Apple Silicon GPU:</div>
             <select id="execution-mode">
               <option value="adaptive" selected>Adaptive (Fast & Balanced — Recommended)</option>
               <option value="pipelined">Pipelined (Double-Buffered GPU Streaming)</option>
@@ -983,16 +1003,73 @@ def get_web_ui_html() -> str:
             </select>
           </div>
 
-          <!-- Model Lifecycle & Pinning (Inspired by oMLX) -->
+          <!-- Weight Quantization -->
+          <div class="control-group" style="background: rgba(255,255,255,0.02); padding: 8px; border-radius: 6px; border: 1px solid var(--card-border);">
+            <div class="control-label">
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                <input type="checkbox" id="quantize-toggle" onchange="toggleQuantControls(this.checked)" style="accent-color: var(--accent);">
+                <span>⚡ Weight Quantization</span>
+              </label>
+            </div>
+            <div class="control-help">Group-wise in-memory quantization reduces memory bandwidth and device footprint.</div>
+            <div id="quant-controls-box" style="display: none; margin-top: 8px; gap: 8px; flex-direction: column;">
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <span style="font-size: 0.72rem; color: var(--text-muted);">Precision:</span>
+                <select id="quant-bits-select" style="font-size: 0.72rem; padding: 2px 6px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); color: #fff; border-radius: 4px;">
+                  <option value="4" selected>INT4 (Fastest, Minimal Footprint)</option>
+                  <option value="8">INT8 (Higher Precision)</option>
+                </select>
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <span style="font-size: 0.72rem; color: var(--text-muted);">Group Size:</span>
+                <select id="quant-group-select" style="font-size: 0.72rem; padding: 2px 6px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); color: #fff; border-radius: 4px;">
+                  <option value="32">32</option>
+                  <option value="64" selected>64 (Recommended)</option>
+                  <option value="128">128</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- Speculative Decoding -->
+          <div class="control-group" style="background: rgba(255,255,255,0.02); padding: 8px; border-radius: 6px; border: 1px solid var(--card-border);">
+            <div class="control-label">
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                <input type="checkbox" id="speculative-toggle" onchange="toggleSpecControls(this.checked)" style="accent-color: var(--primary);">
+                <span>🚀 Speculative Decoding (Prompt-Lookup)</span>
+              </label>
+            </div>
+            <div class="control-help">Accelerates token generation by drafting $K$ candidate tokens via prompt n-grams.</div>
+            <div id="spec-controls-box" style="display: none; margin-top: 8px; justify-content: space-between; align-items: center;">
+              <span style="font-size: 0.72rem; color: var(--text-muted);">Draft Tokens (K):</span>
+              <select id="spec-k-select" style="font-size: 0.72rem; padding: 2px 6px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); color: #fff; border-radius: 4px;">
+                <option value="2">K = 2</option>
+                <option value="4" selected>K = 4 (Recommended)</option>
+                <option value="8">K = 8</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Word Variety (Anti-Repetition) -->
+          <div class="control-group">
+            <div class="control-label" title="Word Variety (Anti-Repetition)">
+              <span>Word Variety (Anti-Repetition)</span>
+              <span class="control-val" id="rep-penalty-val">1.15</span>
+            </div>
+            <div class="control-help">Prevents the model from repeating words or phrases (1.15 recommended).</div>
+            <input type="range" id="rep-penalty" min="1.0" max="1.4" step="0.05" value="1.15" oninput="updateRepVal(this.value)">
+          </div>
+
+          <!-- Model Lifecycle & Pinning -->
           <div class="control-group">
             <div class="control-label">
               <span>Memory Persistence &amp; Pinning</span>
             </div>
-            <div class="control-help">Prevent swapping or auto-release memory when idle:</div>
+            <div class="control-help">Prevent automatic model unload after inactivity. Individual weights may still be streamed and evicted to stay within the device memory limit.</div>
             <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;">
               <label style="display: flex; align-items: center; gap: 8px; font-size: 0.78rem; color: var(--text-color); cursor: pointer;">
                 <input type="checkbox" id="pin-model-toggle" style="accent-color: var(--accent);">
-                <span>📌 Pin Model in Memory (Never Evict)</span>
+                <span>📌 Keep Model Loaded While Idle</span>
               </label>
               <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
                 <span style="font-size: 0.72rem; color: var(--text-muted);">Auto-Unload if Idle:</span>
@@ -1005,6 +1082,14 @@ def get_web_ui_html() -> str:
                 </select>
               </div>
             </div>
+          </div>
+
+          <!-- Save per-model checkbox -->
+          <div style="display: flex; align-items: center; gap: 6px; margin-top: 2px;">
+            <label style="display: flex; align-items: center; gap: 6px; font-size: 0.72rem; color: #a5b4fc; cursor: pointer;">
+              <input type="checkbox" id="save-model-settings-toggle" checked style="accent-color: var(--accent);">
+              <span>Persist these settings for this model across restarts</span>
+            </label>
           </div>
         </div>
       </div>
@@ -1285,27 +1370,60 @@ def get_web_ui_html() -> str:
 
       <div class="tabs">
         <button class="tab-btn active" onclick="switchTab('claude')">Claude Code</button>
-        <button class="tab-btn" onclick="switchTab('codex')">Codex / Continue</button>
+        <button class="tab-btn" onclick="switchTab('codex')">Codex CLI</button>
+        <button class="tab-btn" onclick="switchTab('continue')">Continue</button>
         <button class="tab-btn" onclick="switchTab('chatgpt')">ChatGPT App / LibreChat</button>
         <button class="tab-btn" onclick="switchTab('python')">Python SDK / cURL</button>
       </div>
 
       <!-- Claude Code Tab -->
       <div id="tab-claude" class="tab-content active">
-        <p>Ensure you have clicked <strong>⚡ Load Model</strong> first, then use your local memory-budgeted model with Anthropic's <strong>Claude Code</strong> CLI:</p>
+        <p>Ensure you have clicked <strong>⚡ Load Model</strong> first, then connect Anthropic's <strong>Claude Code</strong> CLI directly to llmrt:</p>
         <pre><code>export ANTHROPIC_BASE_URL="http://localhost:8000"
 export ANTHROPIC_API_KEY="llmrt"
 claude</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
-        <p style="font-size: 0.8rem; color: var(--text-muted);">llmrt implements native <code>/v1/messages</code> streaming to handle Claude Code prompts directly.</p>
+        <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">
+          llmrt implements text responses and streaming on Anthropic's <code>/v1/messages</code>. Tool-use blocks are not currently implemented, so this is not yet a full Claude Code agent integration.
+        </p>
+        <div style="margin-top: 14px; padding: 12px; border-radius: 8px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border);">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+            <span style="font-size: 0.84rem; font-weight: 600;">Test Loaded Model for Claude Code</span>
+            <button class="btn-secondary" style="font-size: 0.78rem; padding: 5px 12px;" onclick="testIntegration('claude')">🔍 Test Connection</button>
+          </div>
+          <div id="claude-check-result" style="margin-top: 8px; font-size: 0.8rem; display: none;"></div>
+        </div>
       </div>
 
-      <!-- Codex / Continue Tab -->
+      <!-- Codex CLI Tab -->
       <div id="tab-codex" class="tab-content">
-        <p>Add this model definition to your <code>~/.continue/config.json</code> or Codex setup:</p>
+        <p>OpenAI Codex CLI connects to llmrt using the OpenAI <strong>Responses API</strong> protocol (<code>POST /v1/responses</code>) with <code>wire_api = "responses"</code>:</p>
+        <pre><code>model = "default"
+model_provider = "llmrt"
+
+[model_providers.llmrt]
+name = "llmrt"
+base_url = "http://localhost:8000/v1"
+wire_api = "responses"</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
+        <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">
+          Add this definition to your user configuration at <code>~/.codex/config.toml</code>.<br>
+          <em>Important:</em> Codex requires <code>wire_api = "responses"</code> and rejects Chat Completions endpoints. Codex also ignores provider configurations in project-local config files for security. llmrt provides dedicated <code>/v1/responses</code> streaming and will never silently edit your personal config files.
+        </p>
+        <div style="margin-top: 14px; padding: 12px; border-radius: 8px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border);">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+            <span style="font-size: 0.84rem; font-weight: 600;">Test Loaded Model for Codex</span>
+            <button class="btn-secondary" style="font-size: 0.78rem; padding: 5px 12px;" onclick="testIntegration('codex')">🔍 Test Connection</button>
+          </div>
+          <div id="codex-check-result" style="margin-top: 8px; font-size: 0.8rem; display: none;"></div>
+        </div>
+      </div>
+
+      <!-- Continue Tab -->
+      <div id="tab-continue" class="tab-content">
+        <p>Configure Continue extension for VS Code / JetBrains in <code>~/.continue/config.json</code>:</p>
         <pre><code>{
   "models": [
     {
-      "title": "llmrt (Local 30B MoE)",
+      "title": "llmrt (Local Streamed Model)",
       "provider": "openai",
       "model": "default",
       "apiBase": "http://localhost:8000/v1",
@@ -1313,6 +1431,7 @@ claude</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</but
     }
   ]
 }</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
+        <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">Continue connects via the OpenAI Chat Completions protocol (<code>/v1/chat/completions</code>).</p>
       </div>
 
       <!-- ChatGPT Tab -->
@@ -1636,18 +1755,44 @@ for chunk in stream:
         // Update top live pills
         const ramEl = document.getElementById('telem-ram');
         const kvEl = document.getElementById('telem-kv');
+        const sysEl = document.getElementById('telem-sys');
         if (ramEl) {
-          ramEl.innerText = `🧠 ${data.active_ram_gb.toFixed(1)} / ${data.system_ram_gb.toFixed(0)} GB`;
+          ramEl.innerText = `⚡ Device: ${data.active_ram_gb.toFixed(1)} / ${data.budget_gb.toFixed(1)} GB`;
         }
         if (kvEl && data.kv_cache) {
           kvEl.innerText = `📦 KV: ${data.kv_cache.resident_mb.toFixed(0)} / ${data.kv_cache.budget_mb.toFixed(0)} MB`;
+        }
+        if (sysEl) {
+          sysEl.innerText = `🖥️ Mac: ${data.system_ram_gb.toFixed(0)} GB`;
+        }
+
+        // Update header model status badge
+        const statusModelBadge = document.getElementById('status-model-badge');
+        const modelDot = document.getElementById('model-dot');
+        const modelStatusLabel = document.getElementById('model-status-label');
+        if (modelDot && modelStatusLabel) {
+          if (data.is_loaded && data.model_name) {
+            modelDot.style.background = '#34d399';
+            modelStatusLabel.innerText = '● Loaded: ' + data.model_name;
+            if (statusModelBadge) {
+              statusModelBadge.style.borderColor = 'rgba(52, 211, 153, 0.4)';
+              statusModelBadge.style.background = 'rgba(52, 211, 153, 0.12)';
+            }
+          } else {
+            modelDot.style.background = '#94a3b8';
+            modelStatusLabel.innerText = '○ Idle / No Model Loaded';
+            if (statusModelBadge) {
+              statusModelBadge.style.borderColor = 'rgba(148, 163, 184, 0.2)';
+              statusModelBadge.style.background = 'rgba(148, 163, 184, 0.08)';
+            }
+          }
         }
 
         // Update memory status text in sidebar
         const memStatus = document.getElementById('memory-status-text');
         if (memStatus) {
           if (data.is_loaded && data.model_name) {
-            memStatus.innerHTML = `🟢 Ready — ${data.active_ram_gb.toFixed(2)} GB RAM in use`;
+            memStatus.innerHTML = `🟢 Ready — ${data.active_ram_gb.toFixed(2)} GB Device RAM in use`;
             memStatus.style.color = '#34d399';
           } else {
             memStatus.innerHTML = `⚪ Idle — 0 MB RAM in use`;
@@ -1659,6 +1804,12 @@ for chunk in stream:
         if (!data.is_loaded && activeLoadedPath) {
           activeLoadedPath = null;
           updateLoadedState(false, null, null);
+          updateBenchmarkModelTag();
+        }
+      } catch (e) {
+        // Suppress network polling errors
+      }
+    }
           updateBenchmarkModelTag();
         }
       } catch (e) {
@@ -1978,14 +2129,261 @@ for chunk in stream:
     function switchTab(tabId) {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-      event.target.classList.add('active');
-      document.getElementById('tab-' + tabId).classList.add('active');
+      if (event && event.target) {
+        event.target.classList.add('active');
+      }
+      const targetContent = document.getElementById('tab-' + tabId);
+      if (targetContent) targetContent.classList.add('active');
     }
     function copySnippet(btn) {
       const code = btn.parentElement.querySelector('code').innerText;
       navigator.clipboard.writeText(code);
       btn.innerText = 'Copied!';
       setTimeout(() => btn.innerText = 'Copy', 1500);
+    }
+
+    let currentSettingsData = null;
+
+    function toggleQuantControls(checked) {
+      const box = document.getElementById('quant-controls-box');
+      if (box) box.style.display = checked ? 'flex' : 'none';
+    }
+
+    function toggleSpecControls(checked) {
+      const box = document.getElementById('spec-controls-box');
+      if (box) box.style.display = checked ? 'flex' : 'none';
+    }
+
+    function applySettingsToInputs(settings) {
+      if (!settings) return;
+      if (settings.budget_gb !== undefined) {
+        setBudget(settings.budget_gb);
+      }
+      if (settings.kv_budget_mb !== undefined) {
+        setKvBudget(settings.kv_budget_mb);
+      }
+      if (settings.execution_mode) {
+        const m = document.getElementById('execution-mode');
+        if (m) m.value = settings.execution_mode;
+      }
+      if (settings.quantize_weights !== undefined) {
+        const q = document.getElementById('quantize-toggle');
+        if (q) {
+          q.checked = !!settings.quantize_weights;
+          toggleQuantControls(q.checked);
+        }
+      }
+      if (settings.quant_bits) {
+        const qb = document.getElementById('quant-bits-select');
+        if (qb) qb.value = String(settings.quant_bits);
+      }
+      if (settings.quant_group_size) {
+        const qg = document.getElementById('quant-group-select');
+        if (qg) qg.value = String(settings.quant_group_size);
+      }
+      if (settings.speculative !== undefined) {
+        const s = document.getElementById('speculative-toggle');
+        if (s) {
+          s.checked = !!settings.speculative;
+          toggleSpecControls(s.checked);
+        }
+      }
+      if (settings.speculative_k) {
+        const sk = document.getElementById('spec-k-select');
+        if (sk) sk.value = String(settings.speculative_k);
+      }
+      if (settings.repetition_penalty !== undefined) {
+        const rp = document.getElementById('rep-penalty');
+        if (rp) {
+          rp.value = settings.repetition_penalty;
+          updateRepVal(settings.repetition_penalty);
+        }
+      }
+      if (settings.pin_model !== undefined) {
+        const pin = document.getElementById('pin-model-toggle');
+        if (pin) pin.checked = !!settings.pin_model;
+      }
+      if (settings.idle_ttl_minutes !== undefined) {
+        const ttl = document.getElementById('idle-ttl-select');
+        if (ttl) ttl.value = String(settings.idle_ttl_minutes);
+      }
+    }
+
+    async function loadSettings() {
+      try {
+        const res = await fetch('/api/settings');
+        if (!res.ok) return;
+        const data = await res.json();
+        currentSettingsData = data;
+
+        const sel = document.getElementById('profile-select');
+        if (sel && data.profiles) {
+          sel.innerHTML = '';
+          data.profiles.forEach(p => {
+            const opt = document.createElement('option');
+            opt.value = p.name;
+            opt.innerText = p.description ? `${p.name} — ${p.description.split('—')[0].trim()}` : p.name;
+            if (p.name === data.active_profile) opt.selected = true;
+            sel.appendChild(opt);
+          });
+        }
+
+        const badge = document.getElementById('active-profile-badge');
+        if (badge) badge.innerText = data.active_profile;
+
+        const activeProf = data.profiles ? data.profiles.find(p => p.name === data.active_profile) : null;
+        const descEl = document.getElementById('profile-desc');
+        if (descEl && activeProf) {
+          descEl.innerText = activeProf.description || 'Custom profile settings';
+        }
+
+        if (data.resolved_settings) {
+          applySettingsToInputs(data.resolved_settings);
+        }
+      } catch (e) {
+        console.error("Failed to load settings:", e);
+      }
+    }
+
+    async function switchProfile(name) {
+      try {
+        const res = await fetch('/api/profiles/switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name })
+        });
+        const data = await res.json();
+        if (res.ok && data.status === 'ok') {
+          await loadSettings();
+          if (data.resolved_settings) {
+            applySettingsToInputs(data.resolved_settings);
+          }
+          appendNotice('assistant', `📁 Switched active profile to <strong>${name}</strong>.`);
+        } else {
+          alert("Failed to switch profile: " + (data.error || 'Unknown error'));
+        }
+      } catch (e) {
+        alert("Error switching profile: " + e);
+      }
+    }
+
+    async function promptNewProfile() {
+      const name = prompt("Enter a unique name for the new profile:");
+      if (!name || !name.trim()) return;
+      const cleanName = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      const desc = prompt("Enter a short description (optional):", "Custom user profile");
+
+      const defaults = {
+        budget_gb: parseFloat(document.getElementById('budget-gb').value),
+        kv_budget_mb: parseFloat(document.getElementById('kv-budget-mb').value),
+        execution_mode: document.getElementById('execution-mode').value,
+        quantize_weights: document.getElementById('quantize-toggle')?.checked || false,
+        quant_bits: parseInt(document.getElementById('quant-bits-select')?.value || '4', 10),
+        quant_group_size: parseInt(document.getElementById('quant-group-select')?.value || '64', 10),
+        speculative: document.getElementById('speculative-toggle')?.checked || false,
+        speculative_k: parseInt(document.getElementById('spec-k-select')?.value || '4', 10),
+        repetition_penalty: parseFloat(document.getElementById('rep-penalty').value),
+        pin_model: document.getElementById('pin-model-toggle')?.checked || false,
+        idle_ttl_minutes: parseInt(document.getElementById('idle-ttl-select')?.value || '0', 10)
+      };
+
+      try {
+        const res = await fetch('/api/profiles/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: cleanName, description: desc || '', defaults })
+        });
+        const data = await res.json();
+        if (res.ok && data.status === 'ok') {
+          await switchProfile(cleanName);
+        } else {
+          alert("Failed to save profile: " + (data.error || 'Unknown error'));
+        }
+      } catch (e) {
+        alert("Error creating profile: " + e);
+      }
+    }
+
+    async function saveCurrentProfile() {
+      const sel = document.getElementById('profile-select');
+      const name = sel ? sel.value : 'default';
+      const defaults = {
+        budget_gb: parseFloat(document.getElementById('budget-gb').value),
+        kv_budget_mb: parseFloat(document.getElementById('kv-budget-mb').value),
+        execution_mode: document.getElementById('execution-mode').value,
+        quantize_weights: document.getElementById('quantize-toggle')?.checked || false,
+        quant_bits: parseInt(document.getElementById('quant-bits-select')?.value || '4', 10),
+        quant_group_size: parseInt(document.getElementById('quant-group-select')?.value || '64', 10),
+        speculative: document.getElementById('speculative-toggle')?.checked || false,
+        speculative_k: parseInt(document.getElementById('spec-k-select')?.value || '4', 10),
+        repetition_penalty: parseFloat(document.getElementById('rep-penalty').value),
+        pin_model: document.getElementById('pin-model-toggle')?.checked || false,
+        idle_ttl_minutes: parseInt(document.getElementById('idle-ttl-select')?.value || '0', 10)
+      };
+      try {
+        const res = await fetch('/api/profiles/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, defaults })
+        });
+        const data = await res.json();
+        if (res.ok && data.status === 'ok') {
+          alert(`Saved current settings as default for profile '${name}'.`);
+          await loadSettings();
+        } else {
+          alert("Failed to save profile: " + (data.error || 'Unknown error'));
+        }
+      } catch (e) {
+        alert("Error saving profile: " + e);
+      }
+    }
+
+    async function deleteCurrentProfile() {
+      const sel = document.getElementById('profile-select');
+      const name = sel ? sel.value : '';
+      if (!name) return;
+      if (['default', 'low_memory', 'performance'].includes(name)) {
+        alert(`Cannot delete built-in protected profile '${name}'.`);
+        return;
+      }
+      if (!confirm(`Delete profile '${name}'? This cannot be undone.`)) return;
+      try {
+        const res = await fetch('/api/profiles', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name })
+        });
+        const data = await res.json();
+        if (res.ok && data.status === 'ok') {
+          await loadSettings();
+        } else {
+          alert("Failed to delete profile: " + (data.error || 'Unknown error'));
+        }
+      } catch (e) {
+        alert("Error deleting profile: " + e);
+      }
+    }
+
+    async function testIntegration(clientType) {
+      const resultEl = document.getElementById(clientType + '-check-result');
+      if (!resultEl) return;
+      resultEl.style.display = 'block';
+      resultEl.innerHTML = '<span style="color: var(--accent);">⏳ Verifying ' + clientType + ' connection against loaded model...</span>';
+      try {
+        const res = await fetch('/api/integrations/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: clientType })
+        });
+        const data = await res.json();
+        if (data.status === 'ok') {
+          resultEl.innerHTML = `<span style="color: #34d399; font-weight: 600;">✅ Model check passed.</span> <code>${data.model}</code> generated text in <strong>${data.latency_ms}ms</strong>. This checks model generation, not client tool compatibility.`;
+        } else {
+          resultEl.innerHTML = `<span style="color: #ef4444; font-weight: 600;">❌ Connection Check Failed:</span> ${data.error || 'Unknown error'}`;
+        }
+      } catch (e) {
+        resultEl.innerHTML = `<span style="color: #ef4444; font-weight: 600;">❌ Network Error:</span> ${e.message}`;
+      }
     }
 
     // Update UI status badges and buttons
@@ -2083,6 +2481,34 @@ for chunk in stream:
       selectedModelPath = path;
       document.querySelectorAll('.model-card').forEach(c => c.classList.remove('active'));
       cardEl.classList.add('active');
+
+      const mName = (discoveredModels.find(m => m.path === path)?.name) || path.split('/').pop() || 'default';
+      const codexPre = document.querySelector('#tab-codex pre code');
+      if (codexPre) {
+        codexPre.innerText = `model = "${mName}"\nmodel_provider = "llmrt"\n\n[model_providers.llmrt]\nname = "llmrt"\nbase_url = "http://localhost:8000/v1"\nwire_api = "responses"`;
+      }
+      const continuePre = document.querySelector('#tab-continue pre code');
+      if (continuePre) {
+        continuePre.innerText = JSON.stringify({
+          models: [{
+            title: `llmrt (${mName})`,
+            provider: "openai",
+            model: mName,
+            apiBase: "http://localhost:8000/v1",
+            apiKey: "llmrt"
+          }]
+        }, null, 2);
+      }
+
+      if (currentSettingsData && currentSettingsData.per_model_settings) {
+        const pName = path.split('/').pop();
+        const custom = currentSettingsData.per_model_settings[pName] || currentSettingsData.per_model_settings[path];
+        if (custom) {
+          applySettingsToInputs(custom);
+        } else if (currentSettingsData.active_profile_defaults) {
+          applySettingsToInputs(currentSettingsData.active_profile_defaults);
+        }
+      }
     }
 
     // Load Model into RAM
@@ -2111,11 +2537,53 @@ for chunk in stream:
         model_path: selectedModelPath,
         budget_gb: budgetGb,
         kv_budget_mb: parseFloat(document.getElementById('kv-budget-mb').value),
-        repetition_penalty: parseFloat(document.getElementById('rep-penalty').value),
         mode: document.getElementById('execution-mode').value,
+        quantize_weights: document.getElementById('quantize-toggle')?.checked || false,
+        quant_bits: parseInt(document.getElementById('quant-bits-select')?.value || '4', 10),
+        quant_group_size: parseInt(document.getElementById('quant-group-select')?.value || '64', 10),
+        speculative: document.getElementById('speculative-toggle')?.checked || false,
+        speculative_k: parseInt(document.getElementById('spec-k-select')?.value || '4', 10),
+        repetition_penalty: parseFloat(document.getElementById('rep-penalty').value),
         pin_model: document.getElementById('pin-model-toggle')?.checked || false,
-        idle_ttl_minutes: parseInt(document.getElementById('idle-ttl-select')?.value || '0', 10)
+        idle_ttl_minutes: parseInt(document.getElementById('idle-ttl-select')?.value || '0', 10),
+        save_settings: document.getElementById('save-model-settings-toggle')?.checked ?? true,
       };
+
+      try {
+        const res = await fetch('/api/models/load', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (res.ok && data.status === 'ok') {
+          loadBtn.innerHTML = '✅ Model Loaded!';
+          activeLoadedPath = selectedModelPath;
+          updateLoadedState(true, data.model, budgetGb);
+          updateBenchmarkModelTag();
+          pollTelemetry();
+
+          appendNotice('assistant', `✅ <strong>${data.model}</strong> loaded successfully with ${budgetGb.toFixed(1)} GB device memory limit. You can now chat or run benchmarks. API clients can connect, but agent tool calling is not yet supported.`);
+          setTimeout(() => {
+            loadBtn.disabled = false;
+            updateLoadedState(true, data.model, budgetGb);
+            loadDiscoveredModels();
+          }, 1200);
+        } else {
+          const errText = (data && data.error && data.error.message) || data.message || 'Unknown error occurred while loading';
+          alert('Error loading model:\\n\\n' + errText);
+          appendNotice('assistant', `❌ <strong>Load Failed:</strong> ${errText}`);
+          loadBtn.innerHTML = originalText;
+          loadBtn.disabled = false;
+          unloadBtn.disabled = !isModelLoaded;
+        }
+      } catch (e) {
+        alert('Network error loading model: ' + e);
+        loadBtn.innerHTML = originalText;
+        loadBtn.disabled = false;
+        unloadBtn.disabled = !isModelLoaded;
+      }
+    }
 
       try {
         const res = await fetch('/api/models/load', {
@@ -2457,6 +2925,7 @@ for chunk in stream:
     // Init on load
     window.addEventListener('DOMContentLoaded', () => {
       setupScrollTracking();
+      loadSettings();
       loadDiscoveredModels();
       pollTelemetry();
       setInterval(pollTelemetry, 3000);

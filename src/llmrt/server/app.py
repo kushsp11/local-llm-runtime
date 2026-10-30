@@ -67,8 +67,11 @@ class LLMRTEngine:
         self,
         config: ServerConfig,
         model: CausalLM | None = None,
+        settings_manager: Any | None = None,
     ) -> None:
         self.config = config
+        from llmrt.server.settings import SettingsManager
+        self.settings_manager = settings_manager or SettingsManager()
         self._lock = threading.Lock()
         self.model_name = config.model_path
         self.pin_model: bool = False
@@ -533,7 +536,10 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     def _send_cors_headers(self, path: str | None = None) -> None:
         origin = self.headers.get("Origin", "")
         req_path = path or getattr(self, "path", "").split("?")[0].rstrip("/")
-        is_mgmt_path = req_path.startswith("/api/models/") or req_path.startswith("/api/hf/") or req_path == "/api/benchmark/run"
+        is_mgmt_path = any(
+            req_path.startswith(prefix)
+            for prefix in ("/api/models", "/api/hf", "/api/settings", "/api/profiles", "/api/integrations")
+        ) or req_path == "/api/benchmark/run"
 
         if origin:
             is_trusted = self._is_trusted_origin(origin)
@@ -542,7 +548,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             if is_trusted or has_valid_key:
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
                 self.send_header(
                     "Access-Control-Allow-Headers",
                     "Content-Type, Authorization, X-Requested-With, x-llmrt-speculative, x-api-key",
@@ -550,7 +556,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         else:
             if not is_mgmt_path:
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
                 self.send_header(
                     "Access-Control-Allow-Headers",
                     "Content-Type, Authorization, X-Requested-With, x-llmrt-speculative, x-api-key",
@@ -563,7 +569,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
-        """Route GET requests: /, /health, /v1/models, /api/models."""
+        """Route GET requests: /, /health, /v1/models, /api/models, /api/settings."""
         try:
             import mlx.core as mx
             mx.set_default_device(mx.default_device())
@@ -592,6 +598,8 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._handle_models()
         elif parsed_path == "/api/models":
             self._handle_api_models()
+        elif parsed_path == "/api/settings":
+            self._handle_api_settings_get()
         elif parsed_path == "/api/telemetry":
             self._handle_api_telemetry()
         elif parsed_path == "/api/hf/recommended":
@@ -602,7 +610,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(404, f"Unknown endpoint '{self.path}'")
 
     def do_POST(self) -> None:
-        """Route POST requests: /v1/chat/completions, /v1/completions, /v1/messages, /api/models/load, /api/benchmark/run, /api/hf/download."""
+        """Route POST requests: /v1/chat/completions, /v1/completions, /v1/messages, /v1/responses, management APIs."""
         try:
             import mlx.core as mx
             mx.set_default_device(mx.default_device())
@@ -623,7 +631,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # 2. Protect management endpoints against unauthenticated remote network exposure
-        if parsed_path in ("/api/models/load", "/api/models/unload", "/api/hf/download", "/api/hf/cancel", "/api/benchmark/run"):
+        if (
+            parsed_path in ("/api/models/load", "/api/models/unload", "/api/hf/download", "/api/hf/cancel", "/api/benchmark/run")
+            or parsed_path.startswith("/api/settings")
+            or parsed_path.startswith("/api/profiles")
+            or parsed_path.startswith("/api/integrations")
+        ):
             if self.engine.config.host not in ("127.0.0.1", "localhost", "::1") and not self.engine.config.api_key:
                 client_ip = self.client_address[0] if self.client_address else ""
                 if client_ip not in ("127.0.0.1", "localhost", "::1"):
@@ -631,7 +644,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json_error(403, "Remote network access to model management endpoints requires an api_key configured on the server.")
                     return
 
-        # 2. Check API key if configured
+        # 3. Check API key if configured
         if self.engine.config.api_key:
             auth_header = self.headers.get("Authorization", "")
             expected = f"Bearer {self.engine.config.api_key}"
@@ -646,6 +659,8 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._handle_completions()
         elif parsed_path in ("/v1/messages", "/messages"):
             self._handle_anthropic_messages()
+        elif parsed_path in ("/v1/responses", "/responses"):
+            self._handle_codex_responses()
         elif parsed_path == "/api/models/load":
             self._handle_api_load_model()
         elif parsed_path == "/api/models/unload":
@@ -656,6 +671,42 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._handle_api_hf_download()
         elif parsed_path == "/api/hf/cancel":
             self._handle_api_hf_cancel()
+        elif parsed_path == "/api/settings":
+            self._handle_api_settings_post()
+        elif parsed_path == "/api/profiles/switch":
+            self._handle_api_profiles_switch()
+        elif parsed_path == "/api/profiles/save":
+            self._handle_api_profiles_save()
+        elif parsed_path == "/api/integrations/check":
+            self._handle_api_integrations_check()
+        else:
+            self._send_json_error(404, f"Unknown endpoint '{self.path}'")
+
+    def do_DELETE(self) -> None:
+        """Route DELETE requests: /api/profiles."""
+        parsed_path = self.path.split("?")[0].rstrip("/")
+        origin = self.headers.get("Origin", "")
+
+        if origin and not self._is_trusted_origin(origin) and not self._has_valid_api_key():
+            self._send_json_error(403, f"Cross-origin requests from '{origin}' are not allowed.")
+            return
+
+        if self.engine.config.host not in ("127.0.0.1", "localhost", "::1") and not self.engine.config.api_key:
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip not in ("127.0.0.1", "localhost", "::1"):
+                self._send_json_error(403, "Remote network access requires an api_key configured on the server.")
+                return
+
+        if self.engine.config.api_key:
+            auth_header = self.headers.get("Authorization", "")
+            expected = f"Bearer {self.engine.config.api_key}"
+            x_api_key = self.headers.get("x-api-key", "")
+            if auth_header != expected and x_api_key != self.engine.config.api_key:
+                self._send_json_error(401, "Invalid or missing Authorization header")
+                return
+
+        if parsed_path == "/api/profiles":
+            self._handle_api_profiles_delete()
         else:
             self._send_json_error(404, f"Unknown endpoint '{self.path}'")
 
@@ -685,27 +736,31 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             "active": self.engine.model_name if is_loaded else None,
             "is_loaded": is_loaded,
             "current_model": {
-                "name": Path(self.engine.model_name).name if is_loaded else None,
-                "path": str(Path(self.engine.model_name).resolve()) if is_loaded else None,
-                "budget_gb": self.engine.config.device_capacity_bytes / (1024 ** 3),
-                "kv_budget_mb": (self.engine.config.kv_budget_bytes or 0) / (1024 ** 2),
+                "name": Path(self.engine.model_name).name if is_loaded and self.engine.model_name else None,
+                "path": str(Path(self.engine.model_name).resolve()) if is_loaded and self.engine.model_name else None,
+                "budget_gb": round(self.engine.config.device_capacity_bytes / (1024 ** 3), 2),
+                "kv_budget_mb": round((self.engine.config.kv_budget_bytes or 0) / (1024 ** 2), 1),
                 "mode": self.engine.config.execution_mode,
+                "execution_mode": self.engine.config.execution_mode,
+                "quantize_weights": self.engine.config.quantize_weights,
+                "quant_bits": self.engine.config.quant_bits,
+                "quant_group_size": self.engine.config.quant_group_size,
+                "speculative": self.engine.config.speculative,
+                "speculative_k": self.engine.config.speculative_k,
                 "repetition_penalty": self.engine.config.repetition_penalty,
+                "pin_model": getattr(self.engine, "pin_model", False),
+                "idle_ttl_minutes": getattr(self.engine, "idle_ttl_minutes", 0),
                 "is_loaded": is_loaded,
             }
         }
         self._send_json_response(200, payload)
 
     def _handle_api_load_model(self) -> None:
-        """Switch or load active model and memory budget on the fly."""
+        """Switch or load active model and memory budget on the fly with per-model settings."""
         body = self._read_json_body()
         if not body:
             return
         model_path = body.get("model_path") or self.engine.config.model_path
-        budget_gb = float(body.get("budget_gb", 2.0))
-        kv_budget_mb = float(body.get("kv_budget_mb", 256.0))
-        rep_pen = float(body.get("repetition_penalty", 1.15))
-        mode = body.get("mode", "adaptive")
 
         p = Path(model_path)
         if not p.exists():
@@ -738,15 +793,48 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        pin_model = bool(body.get("pin_model", False))
-        idle_ttl_minutes = int(body.get("idle_ttl_minutes", 0))
+        # Resolve defaults from settings manager for this model
+        resolved = self.engine.settings_manager.resolve_settings_for_model(model_path)
+
+        budget_gb = float(body.get("budget_gb", resolved.budget_gb))
+        kv_budget_mb = float(body.get("kv_budget_mb", resolved.kv_budget_mb))
+        rep_pen = float(body.get("repetition_penalty", resolved.repetition_penalty))
+        mode = body.get("mode", body.get("execution_mode", resolved.execution_mode))
+        quantize_weights = bool(body.get("quantize_weights", resolved.quantize_weights))
+        quant_bits = int(body.get("quant_bits", resolved.quant_bits))
+        quant_group_size = int(body.get("quant_group_size", resolved.quant_group_size))
+        speculative = bool(body.get("speculative", resolved.speculative))
+        speculative_k = int(body.get("speculative_k", resolved.speculative_k))
+        pin_model = bool(body.get("pin_model", resolved.pin_model))
+        idle_ttl_minutes = int(body.get("idle_ttl_minutes", resolved.idle_ttl_minutes))
+        save_settings = bool(body.get("save_settings", True))
+
+        if save_settings:
+            self.engine.settings_manager.save_model_settings(model_path, {
+                "budget_gb": budget_gb,
+                "kv_budget_mb": kv_budget_mb,
+                "execution_mode": mode,
+                "quantize_weights": quantize_weights,
+                "quant_bits": quant_bits,
+                "quant_group_size": quant_group_size,
+                "speculative": speculative,
+                "speculative_k": speculative_k,
+                "repetition_penalty": rep_pen,
+                "pin_model": pin_model,
+                "idle_ttl_minutes": idle_ttl_minutes,
+            })
 
         new_config = dataclasses.replace(
             self.engine.config,
             model_path=model_path,
             device_capacity_bytes=int(budget_gb * 1024 * 1024 * 1024),
-            kv_budget_bytes=int(kv_budget_mb * 1024 * 1024),
+            kv_budget_bytes=int(kv_budget_mb * 1024 * 1024) if kv_budget_mb > 0 else None,
             execution_mode=mode,
+            quantize_weights=quantize_weights,
+            quant_bits=quant_bits,
+            quant_group_size=quant_group_size,
+            speculative=speculative,
+            speculative_k=speculative_k,
             repetition_penalty=rep_pen,
             lazy_load=False,
         )
@@ -757,9 +845,18 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self.engine.record_activity()
             self._send_json_response(200, {
                 "status": "ok",
-                "message": f"Successfully loaded {Path(model_path).name} ({budget_gb:.1f} GB RAM limit)",
+                "message": f"Successfully loaded {Path(model_path).name} ({budget_gb:.1f} GB device memory limit)",
                 "model": Path(model_path).name,
                 "is_loaded": True,
+                "budget_gb": budget_gb,
+                "kv_budget_mb": kv_budget_mb,
+                "execution_mode": mode,
+                "quantize_weights": quantize_weights,
+                "quant_bits": quant_bits,
+                "quant_group_size": quant_group_size,
+                "speculative": speculative,
+                "speculative_k": speculative_k,
+                "repetition_penalty": rep_pen,
                 "pin_model": pin_model,
                 "idle_ttl_minutes": idle_ttl_minutes,
             })
@@ -823,10 +920,176 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             "ram_pct": round((active_bytes / (sys_ram * (1024 ** 3))) * 100, 1) if sys_ram > 0 else 0.0,
             "budget_gb": round(self.engine.config.device_capacity_bytes / (1024 ** 3), 2),
             "mode": self.engine.config.execution_mode,
+            "execution_mode": self.engine.config.execution_mode,
+            "quantize_weights": self.engine.config.quantize_weights,
+            "quant_bits": self.engine.config.quant_bits,
+            "quant_group_size": self.engine.config.quant_group_size,
+            "speculative": self.engine.config.speculative,
+            "speculative_k": self.engine.config.speculative_k,
+            "repetition_penalty": self.engine.config.repetition_penalty,
             "kv_cache": kv_info,
             "pin_model": getattr(self.engine, "pin_model", False),
             "idle_ttl_minutes": getattr(self.engine, "idle_ttl_minutes", 0),
         })
+
+    def _handle_api_settings_get(self) -> None:
+        """Return profiles, active profile, resolved settings, and live engine status."""
+        cur_model = self.engine.model_name
+        data = self.engine.settings_manager.to_dict(current_model=cur_model)
+        data["live_engine_config"] = {
+            "device_capacity_bytes": self.engine.config.device_capacity_bytes,
+            "budget_gb": round(self.engine.config.device_capacity_bytes / (1024 ** 3), 2),
+            "kv_budget_bytes": self.engine.config.kv_budget_bytes,
+            "kv_budget_mb": round((self.engine.config.kv_budget_bytes or 0) / (1024 ** 2), 1),
+            "execution_mode": self.engine.config.execution_mode,
+            "quantize_weights": self.engine.config.quantize_weights,
+            "quant_bits": self.engine.config.quant_bits,
+            "quant_group_size": self.engine.config.quant_group_size,
+            "speculative": self.engine.config.speculative,
+            "speculative_k": self.engine.config.speculative_k,
+            "repetition_penalty": self.engine.config.repetition_penalty,
+            "pin_model": getattr(self.engine, "pin_model", False),
+            "idle_ttl_minutes": getattr(self.engine, "idle_ttl_minutes", 0),
+            "is_loaded": self.engine.model is not None,
+            "model_name": Path(self.engine.model_name).name if self.engine.model_name else None,
+        }
+        self._send_json_response(200, data)
+
+    def _handle_api_settings_post(self) -> None:
+        """Save per-model settings or update active profile defaults."""
+        body = self._read_json_body() or {}
+        model_name = body.get("model")
+        settings_dict = body.get("settings", {})
+        if model_name:
+            prof = self.engine.settings_manager.save_model_settings(model_name, settings_dict)
+            self._send_json_response(200, {
+                "status": "ok",
+                "message": f"Saved settings for model '{Path(model_name).name}' in profile '{prof.name}'",
+                "settings": self.engine.settings_manager.to_dict(model_name),
+            })
+        else:
+            active = self.engine.settings_manager.get_active_profile()
+            prof = self.engine.settings_manager.save_profile(active.name, defaults=settings_dict)
+            self._send_json_response(200, {
+                "status": "ok",
+                "message": f"Updated defaults for profile '{prof.name}'",
+                "settings": self.engine.settings_manager.to_dict(),
+            })
+
+    def _handle_api_profiles_switch(self) -> None:
+        """Switch active profile by name."""
+        body = self._read_json_body() or {}
+        profile_name = body.get("name")
+        if not profile_name:
+            self._send_json_error(400, "Missing 'name' field")
+            return
+        try:
+            prof = self.engine.settings_manager.set_active_profile(profile_name)
+            resolved = self.engine.settings_manager.resolve_settings_for_model(self.engine.model_name)
+            self._send_json_response(200, {
+                "status": "ok",
+                "active_profile": prof.name,
+                "resolved_settings": resolved.to_dict(),
+                "message": f"Switched active profile to '{prof.name}'",
+            })
+        except KeyError as e:
+            self._send_json_error(404, str(e))
+
+    def _handle_api_profiles_save(self) -> None:
+        """Create or save a named profile."""
+        body = self._read_json_body() or {}
+        name = body.get("name")
+        if not name:
+            self._send_json_error(400, "Missing 'name' field")
+            return
+        defaults = body.get("defaults")
+        per_model = body.get("per_model")
+        desc = body.get("description", "")
+        try:
+            prof = self.engine.settings_manager.save_profile(name, defaults=defaults, per_model=per_model, description=desc)
+            self._send_json_response(200, {
+                "status": "ok",
+                "profile": prof.to_dict(),
+                "message": f"Saved profile '{name}'",
+            })
+        except Exception as e:
+            self._send_json_error(400, str(e))
+
+    def _handle_api_profiles_delete(self) -> None:
+        """Delete a custom profile."""
+        body = self._read_json_body() or {}
+        name = body.get("name")
+        if not name:
+            self._send_json_error(400, "Missing 'name' field")
+            return
+        try:
+            deleted = self.engine.settings_manager.delete_profile(name)
+            if deleted:
+                self._send_json_response(200, {
+                    "status": "ok",
+                    "message": f"Profile '{name}' deleted.",
+                    "active_profile": self.engine.settings_manager.active_profile_name,
+                })
+            else:
+                self._send_json_error(404, f"Profile '{name}' not found")
+        except ValueError as e:
+            self._send_json_error(400, str(e))
+
+    def _handle_api_integrations_check(self) -> None:
+        """Verify client integration connection (Claude Code or Codex) against loaded model."""
+        body = self._read_json_body() or {}
+        client_type = str(body.get("type", "claude")).lower()
+
+        if self.engine.model is None:
+            self._send_json_response(200, {
+                "status": "error",
+                "client_type": client_type,
+                "error": "No model is currently loaded in memory. Please select a model in the sidebar and click '⚡ Load Model' first.",
+            })
+            return
+
+        t0 = time.perf_counter()
+        model_name = Path(self.engine.model_name).name if self.engine.model_name else "default"
+        try:
+            if client_type in ("claude", "claude_code"):
+                prompt = self.engine.format_chat_prompt([{"role": "user", "content": "ping"}])
+                full_text, _, token_count = self.engine.generate_sync(prompt, max_new_tokens=1)
+                latency = round((time.perf_counter() - t0) * 1000, 1)
+                self._send_json_response(200, {
+                    "status": "ok",
+                    "client_type": "claude",
+                    "model": model_name,
+                    "endpoint": "/v1/messages",
+                    "check_scope": "loaded_model_generation",
+                    "latency_ms": latency,
+                    "sample": full_text[:40],
+                    "message": f"Loaded model '{model_name}' generated text in {latency}ms. This does not verify Claude Code tool-use compatibility.",
+                })
+            elif client_type in ("codex", "codex_cli"):
+                prompt = self.engine.format_chat_prompt([{"role": "user", "content": "ping"}])
+                full_text, _, token_count = self.engine.generate_sync(prompt, max_new_tokens=1)
+                latency = round((time.perf_counter() - t0) * 1000, 1)
+                self._send_json_response(200, {
+                    "status": "ok",
+                    "client_type": "codex",
+                    "model": model_name,
+                    "endpoint": "/v1/responses",
+                    "wire_api": "responses",
+                    "check_scope": "loaded_model_generation",
+                    "latency_ms": latency,
+                    "sample": full_text[:40],
+                    "message": f"Loaded model '{model_name}' generated text in {latency}ms. This does not verify Codex tool-call compatibility.",
+                })
+            else:
+                self._send_json_error(400, f"Unsupported integration client_type: '{client_type}'")
+        except Exception as e:
+            logger.error("Connection check failed for %s: %s", client_type, e)
+            self._send_json_response(200, {
+                "status": "error",
+                "client_type": client_type,
+                "model": model_name,
+                "error": f"Model inference check failed: {str(e)}",
+            })
 
     def _handle_api_benchmark_run(self) -> None:
         """Run an inference benchmark measuring TTFT, prefill speed, decode speed, and peak memory."""
@@ -1113,6 +1376,82 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         else:
             self._sync_anthropic_response(req_id, prompt, max_tokens, rep_pen)
 
+    def _parse_responses_api_messages(
+        self,
+        input_val: Any,
+        instructions: Any = None,
+    ) -> list[dict[str, str]]:
+        """Parse OpenAI Responses API input and instructions into standard message dicts."""
+        messages: list[dict[str, str]] = []
+        if instructions:
+            if isinstance(instructions, list):
+                inst_text = " ".join(
+                    i.get("text", "") if isinstance(i, dict) else str(i) for i in instructions
+                )
+            else:
+                inst_text = str(instructions)
+            if inst_text.strip():
+                messages.append({"role": "system", "content": inst_text.strip()})
+
+        if isinstance(input_val, str):
+            if input_val.strip():
+                messages.append({"role": "user", "content": input_val})
+        elif isinstance(input_val, list):
+            for item in input_val:
+                if isinstance(item, str):
+                    if item.strip():
+                        messages.append({"role": "user", "content": item})
+                elif isinstance(item, dict):
+                    role = item.get("role", "user")
+                    content = item.get("content", "")
+                    if isinstance(content, list):
+                        parts = []
+                        for p in content:
+                            if isinstance(p, dict):
+                                parts.append(p.get("text") or p.get("input_text") or "")
+                            elif isinstance(p, str):
+                                parts.append(p)
+                        text = " ".join(filter(None, parts))
+                    else:
+                        text = str(content) if content is not None else ""
+                    messages.append({"role": role, "content": text})
+
+        if not messages:
+            messages.append({"role": "user", "content": ""})
+
+        return messages
+
+    def _handle_codex_responses(self) -> None:
+        """Handle OpenAI Responses API (POST /v1/responses, POST /responses) for Codex CLI."""
+        if self.engine.model is None:
+            self._send_json_error(400, "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+            return
+
+        body = self._read_json_body()
+        if body is None:
+            return
+
+        instructions = body.get("instructions")
+        input_val = body.get("input")
+        if not input_val and not instructions:
+            self._send_json_error(400, "Field 'input' or 'instructions' must be provided")
+            return
+
+        messages = self._parse_responses_api_messages(input_val, instructions)
+        stream = bool(body.get("stream", False))
+        max_tokens = int(body.get("max_output_tokens") or body.get("max_tokens") or 1024)
+        rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+
+        prompt = self.engine.format_chat_prompt(messages)
+        req_id = f"resp_{uuid.uuid4().hex[:24]}"
+        item_id = f"item_{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+
+        if stream:
+            self._stream_codex_response(req_id, item_id, created, prompt, max_tokens, rep_pen)
+        else:
+            self._sync_codex_response(req_id, item_id, created, prompt, max_tokens, rep_pen)
+
     def _handle_completions(self) -> None:
         """Handle /v1/completions."""
         if self.engine.model is None:
@@ -1287,6 +1626,181 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             })
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("Client disconnected during Anthropic stream")
+
+    def _sync_codex_response(
+        self,
+        req_id: str,
+        item_id: str,
+        created: int,
+        prompt: str,
+        max_tokens: int,
+        repetition_penalty: float | None = None,
+    ) -> None:
+        """Execute Codex /v1/responses request and send JSON response."""
+        full_text, telem, token_count = self.engine.generate_sync(
+            prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+        )
+        prompt_tokens = self.engine.count_tokens(prompt)
+        payload = {
+            "id": req_id,
+            "object": "response",
+            "created_at": created,
+            "status": "completed",
+            "model": self.engine.model_name or "default",
+            "output": [
+                {
+                    "id": item_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": full_text,
+                        }
+                    ],
+                }
+            ],
+            "usage": {
+                "input_tokens": prompt_tokens,
+                "output_tokens": token_count,
+                "total_tokens": prompt_tokens + token_count,
+            },
+        }
+        self._send_json_response(200, payload, extra_headers=self._telem_to_headers(telem))
+
+    def _stream_codex_response(
+        self,
+        req_id: str,
+        item_id: str,
+        created: int,
+        prompt: str,
+        max_tokens: int,
+        repetition_penalty: float | None = None,
+    ) -> None:
+        """Stream Codex /v1/responses Server-Sent Events."""
+        prompt_tokens = self.engine.count_tokens(prompt)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self._send_cors_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        def send_codex_event(event_type: str, data_dict: dict[str, Any]) -> None:
+            msg = f"event: {event_type}\ndata: {json.dumps(data_dict, ensure_ascii=False)}\n\n"
+            self.wfile.write(msg.encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            # 1. response.created
+            send_codex_event("response.created", {
+                "type": "response.created",
+                "response": {
+                    "id": req_id,
+                    "object": "response",
+                    "created_at": created,
+                    "status": "in_progress",
+                    "model": self.engine.model_name or "default",
+                    "output": [],
+                },
+            })
+
+            # 2. response.output_item.added
+            send_codex_event("response.output_item.added", {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": item_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "in_progress",
+                    "content": [],
+                },
+            })
+
+            # 3. response.content_part.added
+            send_codex_event("response.content_part.added", {
+                "type": "response.content_part.added",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {
+                    "type": "output_text",
+                    "text": "",
+                },
+            })
+
+            # 4. Stream token deltas
+            chunks: list[str] = []
+            for chunk in self.engine.generate_streaming_chunks(
+                prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+            ):
+                chunks.append(chunk)
+                send_codex_event("response.output_text.delta", {
+                    "type": "response.output_text.delta",
+                    "item_id": item_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": chunk,
+                })
+
+            full_text = "".join(chunks)
+            token_count = len(chunks)
+
+            # 5. response.output_item.done
+            send_codex_event("response.output_item.done", {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": item_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": full_text,
+                        }
+                    ],
+                },
+            })
+
+            # 6. response.completed
+            send_codex_event("response.completed", {
+                "type": "response.completed",
+                "response": {
+                    "id": req_id,
+                    "object": "response",
+                    "created_at": created,
+                    "status": "completed",
+                    "model": self.engine.model_name or "default",
+                    "output": [
+                        {
+                            "id": item_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": full_text,
+                                }
+                            ],
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": prompt_tokens,
+                        "output_tokens": token_count,
+                        "total_tokens": prompt_tokens + token_count,
+                    },
+                },
+            })
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected during Codex stream")
+        except Exception as e:
+            logger.error("Error during Codex streaming: %s", e)
 
     def _stream_chat_response(
         self,
@@ -1544,6 +2058,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 def create_server(
     config: ServerConfig,
     engine: LLMRTEngine | None = None,
+    settings_manager: Any | None = None,
 ) -> http.server.ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer instance."""
     if config.host not in ("127.0.0.1", "localhost", "::1") and not config.api_key and not config.allow_unauthenticated:
@@ -1553,7 +2068,9 @@ def create_server(
         )
 
     if engine is None:
-        engine = LLMRTEngine(config=config)
+        engine = LLMRTEngine(config=config, settings_manager=settings_manager)
+    elif settings_manager is not None:
+        engine.settings_manager = settings_manager
 
     class ReusableThreadingServer(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
