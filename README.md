@@ -119,6 +119,16 @@ The Web UI lets you configure fine-grained settings per model:
 - **Keep Model Loaded**: Prevent the runtime from automatically unloading the selected model while idle. Individual weights may still be streamed and evicted to honor the device memory limit.
 - **Idle Auto-Unload**: Optionally unload an idle model after $N$ minutes to free memory. It is disabled by default.
 
+### Model Reasoning & Thinking Suppression
+
+Reasoning models (e.g., DeepSeek-R1, QwQ, Qwen-Math, and specialized fine-tunes) frequently generate internal thinking scratchpads:
+- **Default Suppression**: By default, `llmrt` automatically detects and suppresses internal reasoning tokens and tags in both streamed and non-streamed responses across all endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/completions`) and the Web UI. The user-facing answer following the reasoning block is preserved cleanly.
+- **Zero-Flicker Streaming**: Split or incomplete reasoning markers (e.g. tokens split as `<`, `th`, `ink>`) are buffered and filtered without briefly flashing thought content to the client.
+- **Supported Markers**: `<think>...</think>`, `<thought>...</thought>`, `<reasoning>...</reasoning>`, `<|thought|>...</|thought|>`, `<|begin_of_thought|>...<|end_of_thought|>`, `[THINK]...[/THINK]`, `[THOUGHT]...[/THOUGHT]`, `[REASONING]...[/REASONING]`, and prompt-prefixed reasoning blocks.
+- **Opt-in Reasoning**:
+  - **Web UI**: Check the **🧠 Show Model Reasoning (Opt-in)** toggle below the chat input to render thought processes in an expandable `<details>` dropdown.
+  - **API**: Pass `"include_reasoning": true` (or `"show_reasoning": true`) in your request payload, or send `x-llmrt-include-reasoning: true` as an HTTP header. When enabled, `/v1/chat/completions` populates `reasoning_content` and `/v1/messages` emits Anthropic `thinking` blocks.
+
 ### Named Profiles & Persistence
 
 Settings are managed via named profiles (`default` / Balanced, `low_memory`, and `performance`) or custom user profiles:

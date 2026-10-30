@@ -1355,7 +1355,21 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
         rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
-        skip_thinking = bool(body.get("skip_thinking", False))
+
+        # Opt-in reasoning: suppressed by default unless explicitly requested
+        include_reasoning = False
+        if "include_reasoning" in body:
+            include_reasoning = bool(body["include_reasoning"])
+        elif "show_reasoning" in body:
+            include_reasoning = bool(body["show_reasoning"])
+        elif "skip_thinking" in body:
+            include_reasoning = not bool(body["skip_thinking"])
+        else:
+            h_reasoning = self.headers.get("x-llmrt-include-reasoning", "").lower()
+            if h_reasoning in ("true", "1", "yes"):
+                include_reasoning = True
+
+        skip_thinking = not include_reasoning
         speculative_req = body.get("speculative", None)
         if speculative_req is None:
             h_spec = self.headers.get("x-llmrt-speculative", "").lower()
@@ -1367,9 +1381,13 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         created = int(time.time())
 
         if stream:
-            self._stream_chat_response(req_id, created, prompt, max_tokens, speculative_req, rep_pen)
+            self._stream_chat_response(
+                req_id, created, prompt, max_tokens, speculative_req, rep_pen, include_reasoning=include_reasoning
+            )
         else:
-            self._sync_chat_response(req_id, created, prompt, max_tokens, speculative_req, rep_pen)
+            self._sync_chat_response(
+                req_id, created, prompt, max_tokens, speculative_req, rep_pen, include_reasoning=include_reasoning
+            )
 
     def _handle_anthropic_messages(self) -> None:
         """Handle Anthropic Messages API (POST /v1/messages) for Claude Code and Anthropic clients."""
@@ -1397,13 +1415,29 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         tools = normalize_tools(body.get("tools"), "anthropic")
         tool_choice = body.get("tool_choice")
 
+        include_reasoning = False
+        if "include_reasoning" in body:
+            include_reasoning = bool(body["include_reasoning"])
+        elif "show_reasoning" in body:
+            include_reasoning = bool(body["show_reasoning"])
+        elif body.get("thinking") and isinstance(body.get("thinking"), dict) and body.get("thinking", {}).get("type") == "enabled":
+            include_reasoning = True
+        else:
+            h_reasoning = self.headers.get("x-llmrt-include-reasoning", "").lower()
+            if h_reasoning in ("true", "1", "yes"):
+                include_reasoning = True
+
         prompt = self.engine.format_chat_prompt(messages, tools=tools, tool_choice=tool_choice)
         req_id = f"msg_{uuid.uuid4().hex[:20]}"
 
         if stream:
-            self._stream_anthropic_response(req_id, prompt, max_tokens, rep_pen, tools, tool_choice)
+            self._stream_anthropic_response(
+                req_id, prompt, max_tokens, rep_pen, tools, tool_choice, include_reasoning=include_reasoning
+            )
         else:
-            self._sync_anthropic_response(req_id, prompt, max_tokens, rep_pen, tools, tool_choice)
+            self._sync_anthropic_response(
+                req_id, prompt, max_tokens, rep_pen, tools, tool_choice, include_reasoning=include_reasoning
+            )
 
     def _parse_responses_api_messages(
         self,
@@ -1454,15 +1488,29 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         tools = normalize_tools(body.get("tools"), "responses")
         tool_choice = body.get("tool_choice")
 
+        include_reasoning = False
+        if "include_reasoning" in body:
+            include_reasoning = bool(body["include_reasoning"])
+        elif "show_reasoning" in body:
+            include_reasoning = bool(body["show_reasoning"])
+        else:
+            h_reasoning = self.headers.get("x-llmrt-include-reasoning", "").lower()
+            if h_reasoning in ("true", "1", "yes"):
+                include_reasoning = True
+
         prompt = self.engine.format_chat_prompt(messages, tools=tools, tool_choice=tool_choice)
         req_id = f"resp_{uuid.uuid4().hex[:24]}"
         item_id = f"item_{uuid.uuid4().hex[:24]}"
         created = int(time.time())
 
         if stream:
-            self._stream_codex_response(req_id, item_id, created, prompt, max_tokens, rep_pen, tools, tool_choice)
+            self._stream_codex_response(
+                req_id, item_id, created, prompt, max_tokens, rep_pen, tools, tool_choice, include_reasoning=include_reasoning
+            )
         else:
-            self._sync_codex_response(req_id, item_id, created, prompt, max_tokens, rep_pen, tools, tool_choice)
+            self._sync_codex_response(
+                req_id, item_id, created, prompt, max_tokens, rep_pen, tools, tool_choice, include_reasoning=include_reasoning
+            )
 
     def _handle_completions(self) -> None:
         """Handle /v1/completions."""
@@ -1482,14 +1530,15 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_tokens") or 64)
         speculative_req = body.get("speculative", None)
+        include_reasoning = bool(body.get("include_reasoning", False) or body.get("show_reasoning", False))
 
         req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
 
         if stream:
-            self._stream_completion_response(req_id, created, prompt, max_tokens, speculative_req)
+            self._stream_completion_response(req_id, created, prompt, max_tokens, speculative_req, include_reasoning=include_reasoning)
         else:
-            self._sync_completion_response(req_id, created, prompt, max_tokens, speculative_req)
+            self._sync_completion_response(req_id, created, prompt, max_tokens, speculative_req, include_reasoning=include_reasoning)
 
     # -------------------------------------------------------------------------
     # Execution & Streaming Helpers
@@ -1503,12 +1552,23 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         max_tokens: int,
         speculative: bool | None,
         repetition_penalty: float | None = None,
+        include_reasoning: bool = False,
     ) -> None:
         """Execute chat completion and send complete JSON response."""
+        from llmrt.server.reasoning import extract_reasoning
         full_text, telem, token_count = self.engine.generate_sync(
             prompt, max_new_tokens=max_tokens, speculative=speculative, repetition_penalty=repetition_penalty
         )
+        prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
+        clean_text, thoughts = extract_reasoning(full_text, prompt_has_open_think=prompt_has_open)
         prompt_tokens = self.engine.count_tokens(prompt)
+
+        msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": clean_text,
+        }
+        if include_reasoning and thoughts is not None:
+            msg["reasoning_content"] = thoughts
 
         payload = {
             "id": req_id,
@@ -1518,10 +1578,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             "choices": [
                 {
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": full_text,
-                    },
+                    "message": msg,
                     "finish_reason": "stop",
                 }
             ],
@@ -1541,15 +1598,21 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         repetition_penalty: float | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        include_reasoning: bool = False,
     ) -> None:
         """Execute Anthropic completion and send JSON response."""
+        from llmrt.server.reasoning import extract_reasoning
         from llmrt.server.tool_calls import parse_tool_output
         full_text, telem, token_count = self.engine.generate_sync(
             prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
         )
-        text, calls = parse_tool_output(full_text, tools or [], tool_choice)
+        prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
+        clean_text, thoughts = extract_reasoning(full_text, prompt_has_open_think=prompt_has_open)
+        text, calls = parse_tool_output(clean_text, tools or [], tool_choice)
         prompt_tokens = self.engine.count_tokens(prompt)
         content: list[dict[str, Any]] = []
+        if include_reasoning and thoughts is not None:
+            content.append({"type": "thinking", "thinking": thoughts})
         if text:
             content.append({"type": "text", "text": text})
         for call in calls:
@@ -1582,16 +1645,21 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         repetition_penalty: float | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        include_reasoning: bool = False,
     ) -> None:
         """Stream Anthropic tokens for Claude Code."""
+        from llmrt.server.reasoning import ReasoningStreamFilter, extract_reasoning
         from llmrt.server.tool_calls import parse_tool_output
+        prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
+
         # Buffer tool-enabled turns so no text is sent before we know whether
         # the model emitted a structured tool request. Plain chat remains token streamed.
         if tools:
             generated, _, token_count = self.engine.generate_sync(
                 prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
             )
-            text, calls = parse_tool_output(generated, tools, tool_choice)
+            clean_gen, thoughts = extract_reasoning(generated, prompt_has_open_think=prompt_has_open)
+            text, calls = parse_tool_output(clean_gen, tools, tool_choice)
             prompt_tokens = self.engine.count_tokens(prompt)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1646,6 +1714,11 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(msg.encode("utf-8"))
             self.wfile.flush()
 
+        stream_filter = ReasoningStreamFilter(
+            include_reasoning=include_reasoning,
+            prompt_has_open_think=prompt_has_open,
+        )
+
         try:
             # 1. message_start
             send_anthropic_event("message_start", {
@@ -1662,40 +1735,59 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 }
             })
 
-            # 2. content_block_start
-            send_anthropic_event("content_block_start", {
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": {"type": "text", "text": ""},
-            })
+            block_index = 0
+            text_block_started = False
+            thinking_block_started = False
+            token_count = 0
 
-            # 3. content_block_delta
             gen = self.engine.generate_streaming_chunks(
                 prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
             )
-            token_count = 0
-            for chunk_text in gen:
+            for item in stream_filter.filter_chunks(gen):
                 token_count += 1
-                send_anthropic_event("content_block_delta", {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "text_delta", "text": chunk_text},
-                })
+                if item.reasoning and include_reasoning:
+                    if not thinking_block_started:
+                        send_anthropic_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_index,
+                            "content_block": {"type": "thinking", "thinking": ""},
+                        })
+                        thinking_block_started = True
+                    send_anthropic_event("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": block_index,
+                        "delta": {"type": "thinking_delta", "thinking": item.reasoning},
+                    })
+                if item.text:
+                    if thinking_block_started and not text_block_started:
+                        send_anthropic_event("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                        block_index += 1
+                        thinking_block_started = False
+                    if not text_block_started:
+                        send_anthropic_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_index,
+                            "content_block": {"type": "text", "text": ""},
+                        })
+                        text_block_started = True
+                    send_anthropic_event("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": block_index,
+                        "delta": {"type": "text_delta", "text": item.text},
+                    })
 
-            # 4. content_block_stop
-            send_anthropic_event("content_block_stop", {
-                "type": "content_block_stop",
-                "index": 0,
-            })
+            if thinking_block_started:
+                send_anthropic_event("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                block_index += 1
+            if text_block_started:
+                send_anthropic_event("content_block_stop", {"type": "content_block_stop", "index": block_index})
 
-            # 5. message_delta
+            # message_delta and message_stop
             send_anthropic_event("message_delta", {
                 "type": "message_delta",
                 "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                 "usage": {"output_tokens": token_count},
             })
-
-            # 6. message_stop
             send_anthropic_event("message_stop", {
                 "type": "message_stop",
             })
@@ -1712,13 +1804,17 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         repetition_penalty: float | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        include_reasoning: bool = False,
     ) -> None:
         """Execute Codex /v1/responses request and send JSON response."""
+        from llmrt.server.reasoning import extract_reasoning
         from llmrt.server.tool_calls import parse_tool_output
+        prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
         full_text, telem, token_count = self.engine.generate_sync(
             prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
         )
-        text, calls = parse_tool_output(full_text, tools or [], tool_choice)
+        clean_text, thoughts = extract_reasoning(full_text, prompt_has_open_think=prompt_has_open)
+        text, calls = parse_tool_output(clean_text, tools or [], tool_choice)
         prompt_tokens = self.engine.count_tokens(prompt)
         output: list[dict[str, Any]] = []
         if text:
@@ -1757,13 +1853,19 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         repetition_penalty: float | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        include_reasoning: bool = False,
     ) -> None:
         """Stream Codex /v1/responses Server-Sent Events."""
         if tools:
             self._stream_codex_tool_response(
-                req_id, item_id, created, prompt, max_tokens, repetition_penalty, tools, tool_choice
+                req_id, item_id, created, prompt, max_tokens, repetition_penalty, tools, tool_choice, include_reasoning=include_reasoning
             )
             return
+
+        from llmrt.server.reasoning import ReasoningStreamFilter
+        prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
+        stream_filter = ReasoningStreamFilter(include_reasoning=include_reasoning, prompt_has_open_think=prompt_has_open)
+
         prompt_tokens = self.engine.count_tokens(prompt)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1817,19 +1919,21 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 },
             })
 
-            # 4. Stream token deltas
+            # 4. Stream token deltas with reasoning filtered out
             chunks: list[str] = []
-            for chunk in self.engine.generate_streaming_chunks(
+            raw_gen = self.engine.generate_streaming_chunks(
                 prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
-            ):
-                chunks.append(chunk)
-                send_codex_event("response.output_text.delta", {
-                    "type": "response.output_text.delta",
-                    "item_id": item_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "delta": chunk,
-                })
+            )
+            for item in stream_filter.filter_chunks(raw_gen):
+                if item.text:
+                    chunks.append(item.text)
+                    send_codex_event("response.output_text.delta", {
+                        "type": "response.output_text.delta",
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": item.text,
+                    })
 
             full_text = "".join(chunks)
             token_count = len(chunks)
@@ -1897,13 +2001,17 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         repetition_penalty: float | None,
         tools: list[dict[str, Any]],
         tool_choice: Any,
+        include_reasoning: bool = False,
     ) -> None:
         """Buffer a tool-enabled response, then emit text or function-call SSE items."""
+        from llmrt.server.reasoning import extract_reasoning
         from llmrt.server.tool_calls import parse_tool_output
+        prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
         generated, _, token_count = self.engine.generate_sync(
             prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
         )
-        text, calls = parse_tool_output(generated, tools, tool_choice)
+        clean_gen, thoughts = extract_reasoning(generated, prompt_has_open_think=prompt_has_open)
+        text, calls = parse_tool_output(clean_gen, tools, tool_choice)
         prompt_tokens = self.engine.count_tokens(prompt)
         output: list[dict[str, Any]] = []
         self.send_response(200)
@@ -1963,8 +2071,10 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         max_tokens: int,
         speculative: bool | None,
         repetition_penalty: float | None = None,
+        include_reasoning: bool = False,
     ) -> None:
         """Stream chat completion tokens in real-time as SSE chunks."""
+        from llmrt.server.reasoning import ReasoningStreamFilter
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1990,27 +2100,37 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         }
         self._write_sse_event(role_chunk)
 
+        prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
+        stream_filter = ReasoningStreamFilter(
+            include_reasoning=include_reasoning,
+            prompt_has_open_think=prompt_has_open,
+        )
+
         try:
             gen = self.engine.generate_streaming_chunks(
                 prompt, max_new_tokens=max_tokens, speculative=speculative, repetition_penalty=repetition_penalty
             )
-            for chunk_text in gen:
-                if not chunk_text:
-                    continue
-                chunk_obj = {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": self.engine.model_name,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": chunk_text},
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-                self._write_sse_event(chunk_obj)
+            for item in stream_filter.filter_chunks(gen):
+                delta_payload: dict[str, Any] = {}
+                if item.reasoning and include_reasoning:
+                    delta_payload["reasoning_content"] = item.reasoning
+                if item.text:
+                    delta_payload["content"] = item.text
+                if delta_payload:
+                    chunk_obj = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": self.engine.model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": delta_payload,
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    self._write_sse_event(chunk_obj)
 
             # Send finish chunk
             finish_chunk = {
@@ -2038,11 +2158,16 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         prompt: str,
         max_tokens: int,
         speculative: bool | None,
+        include_reasoning: bool = False,
     ) -> None:
         """Execute text completion and send complete JSON response."""
+        from llmrt.server.reasoning import extract_reasoning
         full_text, telem, token_count = self.engine.generate_sync(
             prompt, max_new_tokens=max_tokens, speculative=speculative
         )
+        if not include_reasoning:
+            prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
+            full_text, _ = extract_reasoning(full_text, prompt_has_open_think=prompt_has_open)
         prompt_tokens = self.engine.count_tokens(prompt)
 
         payload = {
@@ -2073,8 +2198,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         prompt: str,
         max_tokens: int,
         speculative: bool | None,
+        include_reasoning: bool = False,
     ) -> None:
         """Stream text completion tokens in real-time as SSE chunks."""
+        from llmrt.server.reasoning import ReasoningStreamFilter
+        prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
+        stream_filter = ReasoningStreamFilter(include_reasoning=include_reasoning, prompt_has_open_think=prompt_has_open)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -2088,7 +2217,10 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             gen = self.engine.generate_streaming_chunks(
                 prompt, max_new_tokens=max_tokens, speculative=speculative
             )
-            for chunk_text in gen:
+            for item in stream_filter.filter_chunks(gen):
+                chunk_text = item.text or (item.reasoning if include_reasoning else "")
+                if not chunk_text:
+                    continue
                 chunk_obj = {
                     "id": req_id,
                     "object": "text_completion",

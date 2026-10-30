@@ -1130,8 +1130,8 @@ def get_web_ui_html() -> str:
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
             <div style="display: flex; align-items: center; gap: 10px;">
               <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-color); cursor: pointer; user-select: none;">
-                <input type="checkbox" id="chat-thinking-toggle" checked style="accent-color: #8b5cf6;">
-                <span>🧠 Thinking / Reasoning Mode</span>
+                <input type="checkbox" id="chat-thinking-toggle" style="accent-color: #8b5cf6;">
+                <span>🧠 Show Model Reasoning (Opt-in)</span>
               </label>
             </div>
             <div style="display: flex; align-items: center; gap: 6px;">
@@ -2702,23 +2702,24 @@ for chunk in stream:
       document.getElementById('send-btn').innerText = '...';
 
       let accumulated = '';
+      let accumulatedReasoning = '';
       let renderScheduled = false;
       const t0 = performance.now();
+
+      const thinkingToggle = document.getElementById('chat-thinking-toggle');
+      const showReasoning = thinkingToggle ? !!thinkingToggle.checked : false;
+      const maxTokens = parseInt(document.getElementById('chat-max-tokens')?.value || '1024');
 
       function scheduleUpdate() {
         if (!renderScheduled) {
           renderScheduled = true;
           requestAnimationFrame(() => {
-            assistantBubble.innerHTML = formatMarkdown(accumulated);
+            assistantBubble.innerHTML = formatMarkdown(accumulated, false, accumulatedReasoning, showReasoning);
             scrollToBottom();
             renderScheduled = false;
           });
         }
       }
-
-      const thinkingToggle = document.getElementById('chat-thinking-toggle');
-      const skipThinking = thinkingToggle ? !thinkingToggle.checked : false;
-      const maxTokens = parseInt(document.getElementById('chat-max-tokens')?.value || '1024');
 
       try {
         const res = await fetch('/v1/chat/completions', {
@@ -2728,7 +2729,9 @@ for chunk in stream:
             messages: chatHistory,
             stream: true,
             max_tokens: maxTokens,
-            skip_thinking: skipThinking,
+            include_reasoning: showReasoning,
+            show_reasoning: showReasoning,
+            skip_thinking: !showReasoning,
             repetition_penalty: parseFloat(document.getElementById('rep-penalty').value)
           })
         });
@@ -2763,8 +2766,15 @@ for chunk in stream:
               try {
                 const parsed = JSON.parse(dataStr);
                 const delta = parsed.choices?.[0]?.delta?.content || '';
-                accumulated += delta;
-                scheduleUpdate();
+                const reasoningDelta = parsed.choices?.[0]?.delta?.reasoning_content || '';
+                if (reasoningDelta && showReasoning) {
+                  accumulatedReasoning += reasoningDelta;
+                  scheduleUpdate();
+                }
+                if (delta) {
+                  accumulated += delta;
+                  scheduleUpdate();
+                }
               } catch (err) {}
             }
           }
@@ -2775,13 +2785,16 @@ for chunk in stream:
           if (dataStr !== '[DONE]') {
             try {
               const parsed = JSON.parse(dataStr);
-              accumulated += parsed.choices?.[0]?.delta?.content || '';
+              const delta = parsed.choices?.[0]?.delta?.content || '';
+              const reasoningDelta = parsed.choices?.[0]?.delta?.reasoning_content || '';
+              if (reasoningDelta && showReasoning) accumulatedReasoning += reasoningDelta;
+              if (delta) accumulated += delta;
             } catch (err) {}
           }
         }
 
         // Final atomic render on completion
-        assistantBubble.innerHTML = formatMarkdown(accumulated, true);
+        assistantBubble.innerHTML = formatMarkdown(accumulated, true, accumulatedReasoning, showReasoning);
         scrollToBottom(true);
 
         const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
@@ -2809,7 +2822,7 @@ for chunk in stream:
 
       const bubbleDiv = document.createElement('div');
       bubbleDiv.className = 'bubble';
-      bubbleDiv.innerHTML = formatMarkdown(content, true);
+      bubbleDiv.innerHTML = formatMarkdown(content, true, '', false);
 
       msgDiv.appendChild(bubbleDiv);
       messagesEl.appendChild(msgDiv);
@@ -2847,38 +2860,48 @@ for chunk in stream:
       return html;
     }
 
-    function formatMarkdown(text, isDone = false) {
-      if (!text) return '';
+    function formatMarkdown(text, isDone = false, reasoningText = '', showReasoning = false) {
+      let thoughtHtml = '';
 
-      // Check for <think> reasoning tags
-      const hasClosedThink = /<think>([\\s\\S]*?)<\\/think>/i.test(text);
-      const hasUnclosedThink = /<think>([\\s\\S]*)$/i.test(text);
-
-      if (hasClosedThink) {
-        return text.replace(/<think>([\\s\\S]*?)<\\/think>/gi, (match, thoughts) => {
-          const cleanThoughts = escapeHtml(thoughts.trim());
-          return `<details class="thought-box"><summary>💭 Thought Process (Click to expand)</summary><div class="thought-content">${cleanThoughts}</div></details>`;
-        }).replace(/([\\s\\S]*)/, (m) => {
-          const parts = m.split(/(<details[\\s\\S]*?<\\/details>)/g);
-          return parts.map(p => p.startsWith('<details') ? p : renderMarkdownBody(p)).join('');
-        });
-      } else if (hasUnclosedThink) {
-        if (isDone) {
-          return text.replace(/<think>([\\s\\S]*)$/gi, (match, thoughts) => {
-            const cleanThoughts = escapeHtml(thoughts.trim());
-            return `<details class="thought-box" open><summary>💭 Thought Process (Token limit reached)</summary><div class="thought-content">${cleanThoughts}</div></details>
-            <div style="margin-top: 10px; padding: 10px 14px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 8px; font-size: 0.8rem; color: #fbbf24;">
-              ⚠️ <strong>Token limit reached during model reasoning.</strong> The model was still thinking before formulating its answer. Select <strong>2048</strong> or <strong>4096 Max Tokens</strong> above, or uncheck <strong>🧠 Thinking Mode</strong> for direct responses.
-            </div>`;
-          });
+      if (showReasoning) {
+        if (reasoningText) {
+          const cleanThoughts = escapeHtml(reasoningText.trim());
+          if (isDone) {
+            thoughtHtml = `<details class="thought-box"><summary>💭 Thought Process (Click to expand)</summary><div class="thought-content">${cleanThoughts}</div></details>`;
+          } else {
+            thoughtHtml = `<details class="thought-box" open><summary><span class="thinking-dot"></span> 💭 Thinking...</summary><div class="thought-content">${cleanThoughts}</div></details>`;
+          }
+        } else if (text && (/<think>/i.test(text) || /<thought>/i.test(text))) {
+          const closedMatch = text.match(/<(think|thought)>([\\s\\S]*?)<\\/\\1>/i);
+          if (closedMatch) {
+            const cleanThoughts = escapeHtml(closedMatch[2].trim());
+            thoughtHtml = `<details class="thought-box"><summary>💭 Thought Process (Click to expand)</summary><div class="thought-content">${cleanThoughts}</div></details>`;
+            text = text.replace(/<(think|thought)>[\\s\\S]*?<\\/\\1>\\s*/gi, '');
+          } else {
+            const openMatch = text.match(/<(think|thought)>([\\s\\S]*)$/i);
+            if (openMatch) {
+              const cleanThoughts = escapeHtml(openMatch[2].trim());
+              if (isDone) {
+                thoughtHtml = `<details class="thought-box" open><summary>💭 Thought Process (Token limit reached)</summary><div class="thought-content">${cleanThoughts}</div></details>`;
+              } else {
+                thoughtHtml = `<details class="thought-box" open><summary><span class="thinking-dot"></span> 💭 Thinking...</summary><div class="thought-content">${cleanThoughts}</div></details>`;
+              }
+              text = text.replace(/<(think|thought)>[\\s\\S]*$/gi, '');
+            }
+          }
         }
-        return text.replace(/<think>([\\s\\S]*)$/gi, (match, thoughts) => {
-          const cleanThoughts = escapeHtml(thoughts.trim());
-          return `<details class="thought-box" open><summary><span class="thinking-dot"></span> 💭 Thinking...</summary><div class="thought-content">${cleanThoughts}</div></details>`;
-        });
+      } else if (text) {
+        // showReasoning is false: ensure ANY embedded tags are stripped completely
+        text = text.replace(/<(think|thought|reasoning)>[\\s\\S]*?<\\/\\1>\\s*/gi, '');
+        text = text.replace(/<\\|thought\\|>[\\s\\S]*?<\\|\\/thought\\|>\\s*/gi, '');
+        text = text.replace(/\\[(THINK|THOUGHT|REASONING)\\][\\s\\S]*?\\[\\/\\1\\]\\s*/gi, '');
+        text = text.replace(/<(think|thought|reasoning)>[\\s\\S]*$/gi, '');
+        text = text.replace(/^[\\s\\S]*?<\\/(think|thought|reasoning)>\\s*/gi, '');
       }
 
-      return renderMarkdownBody(text);
+      if (!text && !thoughtHtml) return '';
+      const bodyHtml = renderMarkdownBody((text || '').trim());
+      return thoughtHtml ? (thoughtHtml + bodyHtml) : bodyHtml;
     }
 
     // Init on load

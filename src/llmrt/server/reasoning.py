@@ -136,8 +136,8 @@ class ReasoningStreamFilter:
     ) -> None:
         self.include_reasoning = include_reasoning
         self.in_thinking = prompt_has_open_think
+        self.strip_leading_whitespace = prompt_has_open_think
         self.buffer = ""
-        self.thought_buffer = ""
         self.extracted_thoughts: list[str] = []
         self.has_unclosed_thinking = False
 
@@ -159,6 +159,17 @@ class ReasoningStreamFilter:
                     best = (pos, tag)
         return best
 
+    def _clean_text_chunk(self, text: str) -> str:
+        """Strip initial leading newlines after exiting thought mode."""
+        if not text:
+            return ""
+        if self.strip_leading_whitespace:
+            cleaned = text.lstrip("\r\n")
+            if cleaned:
+                self.strip_leading_whitespace = False
+            return cleaned
+        return text
+
     def filter_chunks(
         self,
         chunks: Iterable[str],
@@ -177,10 +188,11 @@ class ReasoningStreamFilter:
                     found_open = self._find_tag(self.buffer, ALL_OPEN_TAGS)
                     if found_open is not None:
                         pos, tag = found_open
-                        # Text before the open tag is clean user-facing text
                         prefix_text = self.buffer[:pos]
                         if prefix_text:
-                            yield StreamChunk(text=prefix_text)
+                            cleaned = self._clean_text_chunk(prefix_text)
+                            if cleaned:
+                                yield StreamChunk(text=cleaned)
                         self.in_thinking = True
                         self.buffer = self.buffer[pos + len(tag):]
                         continue
@@ -195,33 +207,34 @@ class ReasoningStreamFilter:
                             if self.include_reasoning:
                                 yield StreamChunk(reasoning=thought_content)
                         self.in_thinking = False
-                        # Strip immediate newline after close tag
+                        self.strip_leading_whitespace = True
                         self.buffer = self.buffer[pos + len(tag):].lstrip("\r\n")
                         continue
 
-                    # Check if the tail of self.buffer could be a prefix of any open tag
-                    # e.g. self.buffer ends with '<', '<t', '<th', '[', etc.
+                    # Check if the tail of self.buffer could be a prefix of any open or close tag
                     possible_prefix_len = 0
-                    for i in range(1, min(len(self.buffer), MAX_TAG_LEN) + 1):
+                    for i in range(min(len(self.buffer), MAX_TAG_LEN), 0, -1):
                         tail = self.buffer[-i:]
                         if self._matches_any_prefix(tail, ALL_OPEN_TAGS) or self._matches_any_prefix(tail, ALL_CLOSE_TAGS):
                             possible_prefix_len = i
+                            break
 
                     if possible_prefix_len > 0:
-                        # Flush everything up to the potential prefix
                         safe_text = self.buffer[:-possible_prefix_len]
                         if safe_text:
-                            yield StreamChunk(text=safe_text)
+                            cleaned = self._clean_text_chunk(safe_text)
+                            if cleaned:
+                                yield StreamChunk(text=cleaned)
                             self.buffer = self.buffer[-possible_prefix_len:]
                         # Wait for more tokens to disambiguate the prefix
                         break
                     else:
-                        # No prefix matches; entire buffer is safe user-facing text
-                        yield StreamChunk(text=self.buffer)
+                        cleaned = self._clean_text_chunk(self.buffer)
+                        if cleaned:
+                            yield StreamChunk(text=cleaned)
                         self.buffer = ""
                 else:
-                    # We are currently inside a thinking block.
-                    # Look for any close tag.
+                    # Inside thinking block. Look for any close tag.
                     found_close = self._find_tag(self.buffer, ALL_CLOSE_TAGS)
                     if found_close is not None:
                         pos, tag = found_close
@@ -231,40 +244,42 @@ class ReasoningStreamFilter:
                             if self.include_reasoning:
                                 yield StreamChunk(reasoning=thought_content)
                         self.in_thinking = False
-                        # Strip immediate newline after close tag
+                        self.strip_leading_whitespace = True
                         self.buffer = self.buffer[pos + len(tag):].lstrip("\r\n")
                         continue
 
                     # Check if tail could be the start of a close tag (e.g. '</', '</t', etc.)
                     possible_close_prefix_len = 0
-                    for i in range(1, min(len(self.buffer), MAX_TAG_LEN) + 1):
+                    for i in range(min(len(self.buffer), MAX_TAG_LEN), 0, -1):
                         tail = self.buffer[-i:]
                         if self._matches_any_prefix(tail, ALL_CLOSE_TAGS):
                             possible_close_prefix_len = i
+                            break
 
                     if possible_close_prefix_len > 0:
-                        # Safe thought content before the potential close tag prefix
                         safe_thought = self.buffer[:-possible_close_prefix_len]
                         if safe_thought:
                             self.extracted_thoughts.append(safe_thought)
                             if self.include_reasoning:
                                 yield StreamChunk(reasoning=safe_thought)
                             self.buffer = self.buffer[-possible_close_prefix_len:]
-                        # Wait for more tokens to disambiguate the close tag
                         break
                     else:
-                        # Entire buffer is thought content
                         self.extracted_thoughts.append(self.buffer)
                         if self.include_reasoning:
                             yield StreamChunk(reasoning=self.buffer)
                         self.buffer = ""
 
         # Flush any remaining buffer at end of stream
+        if self.in_thinking:
+            self.has_unclosed_thinking = True
+
         if self.buffer:
             if not self.in_thinking:
-                yield StreamChunk(text=self.buffer)
+                cleaned = self._clean_text_chunk(self.buffer)
+                if cleaned:
+                    yield StreamChunk(text=cleaned)
             else:
-                self.has_unclosed_thinking = True
                 self.extracted_thoughts.append(self.buffer)
                 if self.include_reasoning:
                     yield StreamChunk(reasoning=self.buffer)
