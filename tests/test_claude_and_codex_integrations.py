@@ -20,8 +20,10 @@ def get_free_port() -> int:
 
 
 class MockModelForIntegrations:
-    def __init__(self, name: str = "mock-coding-model") -> None:
+    def __init__(self, name: str = "mock-coding-model", chunks=None) -> None:
         self.model_name = name
+        self.chunks = chunks or ["def", " add(a, b):\n", "    return a + b"]
+        self.last_prompt = ""
 
     def generate_stream(
         self,
@@ -30,8 +32,8 @@ class MockModelForIntegrations:
         use_batched_prefill: bool = False,
         repetition_penalty: float = 1.0,
     ) -> Generator[str, None, None]:
-        chunks = ["def", " add(a, b):\n", "    return a + b"]
-        for c in chunks:
+        self.last_prompt = prompt
+        for c in self.chunks:
             time.sleep(0.005)
             yield c
 
@@ -319,4 +321,92 @@ def test_api_key_protection_for_integrations():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_anthropic_tool_use_response_and_tool_result_replay(integration_server):
+    base_url, engine = integration_server
+    engine.model.chunks = ['<tool_call>{"name":"read_file","arguments":{"path":"main.py"}}</tool_call>']
+    tools = [{"name": "read_file", "description": "Read a file", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}]
+
+    with httpx.Client(base_url=base_url) as client:
+        response = client.post("/v1/messages", json={
+            "model": "local", "max_tokens": 50, "tools": tools,
+            "messages": [{"role": "user", "content": "Read main.py"}],
+        })
+        assert response.status_code == 200
+        data = response.json()
+        assert data["stop_reason"] == "tool_use"
+        assert data["content"][0]["type"] == "tool_use"
+        assert data["content"][0]["name"] == "read_file"
+        assert data["content"][0]["input"] == {"path": "main.py"}
+        assert "Available tools" in engine.model.last_prompt
+
+        engine.model.chunks = ["Done"]
+        replay = client.post("/v1/messages", json={
+            "model": "local", "max_tokens": 50, "tools": tools,
+            "messages": [
+                {"role": "assistant", "content": data["content"]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": data["content"][0]["id"], "content": "file contents"}]},
+            ],
+        })
+        assert replay.status_code == 200
+        assert "Tool result" in engine.model.last_prompt
+        assert "file contents" in engine.model.last_prompt
+
+
+def test_anthropic_tool_use_sse_events(integration_server):
+    base_url, engine = integration_server
+    engine.model.chunks = ['<tool_call>{"name":"read_file","arguments":{"path":"a.py"}}</tool_call>']
+    with httpx.Client(base_url=base_url) as client:
+        with client.stream("POST", "/v1/messages", json={
+            "max_tokens": 50, "stream": True,
+            "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "Read a.py"}],
+        }) as response:
+            events = [line.split(": ", 1)[1] for line in response.iter_lines() if line.startswith("event: ")]
+            assert "content_block_start" in events
+            assert "content_block_delta" in events
+            assert "message_stop" in events
+            assert "message_delta" in events
+
+
+def test_codex_function_call_response_and_output_replay(integration_server):
+    base_url, engine = integration_server
+    engine.model.chunks = ['<tool_call>{"name":"run_command","arguments":{"command":"pwd"}}</tool_call>']
+    tools = [{"type": "function", "name": "run_command", "description": "Run command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+    with httpx.Client(base_url=base_url) as client:
+        response = client.post("/v1/responses", json={"input": "Where am I?", "tools": tools})
+        assert response.status_code == 200
+        function_call = response.json()["output"][0]
+        assert function_call["type"] == "function_call"
+        assert function_call["name"] == "run_command"
+        assert json.loads(function_call["arguments"]) == {"command": "pwd"}
+        assert function_call["call_id"]
+
+        engine.model.chunks = ["You are in the repo."]
+        next_response = client.post("/v1/responses", json={
+            "input": [
+                {"type": "function_call", "name": "run_command", "call_id": function_call["call_id"], "arguments": function_call["arguments"]},
+                {"type": "function_call_output", "call_id": function_call["call_id"], "output": "repo path"},
+            ],
+            "tools": tools,
+        })
+        assert next_response.status_code == 200
+        assert "Function result" in engine.model.last_prompt
+        assert "repo path" in engine.model.last_prompt
+
+
+def test_codex_function_call_sse_events(integration_server):
+    base_url, engine = integration_server
+    engine.model.chunks = ['<tool_call>{"name":"run_command","arguments":{"command":"pwd"}}</tool_call>']
+    with httpx.Client(base_url=base_url) as client:
+        with client.stream("POST", "/v1/responses", json={
+            "input": "Where am I?", "stream": True,
+            "tools": [{"type": "function", "name": "run_command", "parameters": {"type": "object"}}],
+        }) as response:
+            events = [line.split(": ", 1)[1] for line in response.iter_lines() if line.startswith("event: ")]
+            assert "response.output_item.added" in events
+            assert "response.function_call_arguments.delta" in events
+            assert "response.function_call_arguments.done" in events
+            assert "response.completed" in events
 

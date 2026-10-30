@@ -20,7 +20,7 @@ When running models locally, available accelerator memory is often the hard bott
 - **Dynamic Eviction Under Hard Budgets**: Safely evicts finished weights to adhere strictly to user-specified device memory limits (e.g. `--budget-gb 2.0`), avoiding OOMs.
 - **MoE Expert Streaming & Quantization**: Dynamically routes and streams active Mixture-of-Experts weights on demand, complemented by group-wise INT4/INT8 weight quantization.
 - **Speculative & Long-Context Acceleration**: Integrated n-gram prompt-lookup speculative decoding, tiled chunked attention, and StreamingLLM attention sinks for bounded KV memory over infinite token streams.
-- **Local Inference APIs**: Provides OpenAI Chat Completions and Anthropic Messages text endpoints alongside an interactive browser dashboard. Tool-use support for coding agents is still in progress.
+- **Local Inference APIs**: Provides OpenAI Chat Completions, Anthropic Messages, and Responses API endpoints, including client-mediated tool calls for coding agents.
 
 ---
 
@@ -90,8 +90,8 @@ llmrt ui --budget-gb 4.0
 
 The server provides:
 - **OpenAI-Compatible Chat Completions**: `POST /v1/chat/completions`
-- **Anthropic Messages API**: `POST /v1/messages` (text and streaming; no `tool_use` support yet)
-- **OpenAI Responses API**: `POST /v1/responses` (text and streaming; no tool-call support yet)
+- **Anthropic Messages API**: `POST /v1/messages` (text, streaming, and `tool_use` blocks)
+- **OpenAI Responses API**: `POST /v1/responses` (text, streaming, and function-call items)
 - **Model & Profile Management REST APIs**: `GET /api/settings`, `POST /api/settings`, `POST /api/profiles/switch`, `POST /api/profiles/save`, `DELETE /api/profiles`, `POST /api/integrations/check`
 
 ---
@@ -138,7 +138,7 @@ Settings are managed via named profiles (`default` / Balanced, `low_memory`, and
 
 ### 1. Claude Code Setup
 
-Claude Code can be pointed at `llmrt` via the Anthropic Messages API (`/v1/messages`). The current endpoint supports text responses and streaming, but not Anthropic `tool_use` blocks, so it is not yet a complete Claude Code agent integration.
+Claude Code connects through the Anthropic Messages API (`/v1/messages`). When tools are provided, `llmrt` includes their schemas in the model prompt and returns recognized calls as Anthropic `tool_use` blocks. Claude Code executes its own tools and sends results back as `tool_result` blocks; `llmrt` does not run shell or filesystem operations itself.
 
 Set the environment variable pointing Claude Code to your `llmrt` server:
 
@@ -158,14 +158,14 @@ export ANTHROPIC_API_KEY="your-token"
 claude
 ```
 
-**Model Check**: Click **Test Claude Connection** in the Web UI Integrations modal to verify that the loaded model can generate text. This does not test `tool_use` compatibility or full Claude Code agent behavior.
+**Model Check**: Click **Test Claude Connection** in the Web UI Integrations modal to verify that the loaded model can generate text. Tool selection depends on the model following the supplied tool schema and prompt.
 
 ### 2. OpenAI Codex CLI Setup
 
 OpenAI Codex requires the **OpenAI Responses API** (`/v1/responses` or `/responses`) using `wire_api = "responses"`.
 
 > [!WARNING]
-> Calling `/v1/chat/completions` does **not** work for Codex. `llmrt` implements text responses and streaming on `/v1/responses`. Tool/function-call output and execution are not currently supported, so this is not yet a full Codex coding-agent integration.
+> Calling `/v1/chat/completions` does **not** work for Codex. `llmrt` returns Responses API function-call items when the model emits a recognized tool request. Codex executes its own tools and sends results back as `function_call_output` input items; `llmrt` does not run shell or filesystem operations itself.
 > Furthermore, Codex ignores project-local `.codex/config.toml` files for security. You must add the provider to your user configuration at `~/.codex/config.toml`.
 
 Add the following to your `~/.codex/config.toml`:
@@ -188,7 +188,7 @@ Then run Codex with your local profile:
 codex --profile local
 ```
 
-**Model Check**: Click **Test Codex Connection** in the Web UI Integrations modal to verify that the loaded model can generate text. This does not verify tool calling or full Codex CLI compatibility.
+**Model Check**: Click **Test Codex Connection** in the Web UI Integrations modal to verify that the loaded model can generate text. Tool selection depends on the model following the supplied tool schemas and prompt.
 
 ### 3. Continue Extension Setup
 
@@ -234,7 +234,7 @@ for chunk in response:
 
 - **Primary Hardware Backend**: Model execution and Metal kernel operations are optimized for **Apple Silicon** (M1/M2/M3/M4) via MLX. A CPU-based `SimulatedDeviceBackend` is included for testing and validation on non-Mac environments, but production inference requires Apple Silicon.
 - **Model Formats**: Directly loads Hugging Face **Safetensors** models (dense LLaMA, Mistral, Qwen, SmolLM, and sparse MoE architectures). Raw binary `.gguf` formats are not natively loaded; download the Safetensors repository variant instead.
-- **Responses API Scope**: Implements text generation and streaming lifecycle events on `/v1/responses`. Tool/function-call output and execution are not yet supported, so Codex is not a full coding-agent integration.
+- **Tool Execution Boundary**: Claude Code and Codex receive structured tool requests and return tool results through their APIs. The clients retain control of tool permissions and execute operations locally; `llmrt` only formats requests and incorporates returned results into later prompts.
 - **Device Budget Enforcement**: `llmrt` guarantees active weight tensors adhere to `--budget-gb`. KV-cache memory is allocated separately; enable `--kv-budget-mb` or attention sink streaming for long sessions.
 
 ---

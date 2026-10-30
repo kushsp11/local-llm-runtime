@@ -290,8 +290,33 @@ class LLMRTEngine:
             "speculative": bool(self.config.speculative),
         }
 
-    def format_chat_prompt(self, messages: list[dict[str, str]], skip_thinking: bool = False) -> str:
+    def format_chat_prompt(
+        self,
+        messages: list[dict[str, str]],
+        skip_thinking: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> str:
         """Format OpenAI chat messages into appropriate model prompt text."""
+        tool_instruction = ""
+        model_tools: list[dict[str, Any]] = []
+        if tools:
+            from llmrt.server.tool_calls import tool_prompt
+            tool_instruction = tool_prompt(tools, tool_choice)
+            model_tools = [{
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "parameters": tool.get("input_schema", {"type": "object"}),
+                },
+            } for tool in tools]
+            messages = [dict(message) for message in messages]
+            system = next((m for m in messages if m.get("role") == "system"), None)
+            if system is None:
+                messages.insert(0, {"role": "system", "content": tool_instruction})
+            else:
+                system["content"] = str(system.get("content", "")) + tool_instruction
         # 1. Prefer native tokenizer chat template if available
         if (
             self.model is not None
@@ -300,9 +325,10 @@ class LLMRTEngine:
             and hasattr(self.model.tokenizer, "apply_chat_template")
         ):
             try:
-                prompt = self.model.tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True
-                )
+                template_kwargs = {"tokenize": False, "add_generation_prompt": True}
+                if model_tools:
+                    template_kwargs["tools"] = model_tools
+                prompt = self.model.tokenizer.apply_chat_template(messages, **template_kwargs)
                 if prompt:
                     m_lower = (self.model_name or "").lower()
                     if skip_thinking and any(k in m_lower for k in ("r1", "qwq", "reasoning")):
@@ -1355,7 +1381,8 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if body is None:
             return
 
-        messages = body.get("messages", [])
+        from llmrt.server.tool_calls import anthropic_messages, normalize_tools
+        messages = anthropic_messages(body.get("messages", []))
         system_prompt = body.get("system")
         if system_prompt:
             if isinstance(system_prompt, list):
@@ -1367,14 +1394,16 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_tokens") or 1024)
         rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+        tools = normalize_tools(body.get("tools"), "anthropic")
+        tool_choice = body.get("tool_choice")
 
-        prompt = self.engine.format_chat_prompt(messages)
+        prompt = self.engine.format_chat_prompt(messages, tools=tools, tool_choice=tool_choice)
         req_id = f"msg_{uuid.uuid4().hex[:20]}"
 
         if stream:
-            self._stream_anthropic_response(req_id, prompt, max_tokens, rep_pen)
+            self._stream_anthropic_response(req_id, prompt, max_tokens, rep_pen, tools, tool_choice)
         else:
-            self._sync_anthropic_response(req_id, prompt, max_tokens, rep_pen)
+            self._sync_anthropic_response(req_id, prompt, max_tokens, rep_pen, tools, tool_choice)
 
     def _parse_responses_api_messages(
         self,
@@ -1382,6 +1411,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         instructions: Any = None,
     ) -> list[dict[str, str]]:
         """Parse OpenAI Responses API input and instructions into standard message dicts."""
+        from llmrt.server.tool_calls import responses_messages
         messages: list[dict[str, str]] = []
         if instructions:
             if isinstance(instructions, list):
@@ -1393,28 +1423,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             if inst_text.strip():
                 messages.append({"role": "system", "content": inst_text.strip()})
 
-        if isinstance(input_val, str):
-            if input_val.strip():
-                messages.append({"role": "user", "content": input_val})
-        elif isinstance(input_val, list):
-            for item in input_val:
-                if isinstance(item, str):
-                    if item.strip():
-                        messages.append({"role": "user", "content": item})
-                elif isinstance(item, dict):
-                    role = item.get("role", "user")
-                    content = item.get("content", "")
-                    if isinstance(content, list):
-                        parts = []
-                        for p in content:
-                            if isinstance(p, dict):
-                                parts.append(p.get("text") or p.get("input_text") or "")
-                            elif isinstance(p, str):
-                                parts.append(p)
-                        text = " ".join(filter(None, parts))
-                    else:
-                        text = str(content) if content is not None else ""
-                    messages.append({"role": role, "content": text})
+        messages.extend(responses_messages(input_val))
 
         if not messages:
             messages.append({"role": "user", "content": ""})
@@ -1437,20 +1446,23 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(400, "Field 'input' or 'instructions' must be provided")
             return
 
+        from llmrt.server.tool_calls import normalize_tools
         messages = self._parse_responses_api_messages(input_val, instructions)
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_output_tokens") or body.get("max_tokens") or 1024)
         rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+        tools = normalize_tools(body.get("tools"), "responses")
+        tool_choice = body.get("tool_choice")
 
-        prompt = self.engine.format_chat_prompt(messages)
+        prompt = self.engine.format_chat_prompt(messages, tools=tools, tool_choice=tool_choice)
         req_id = f"resp_{uuid.uuid4().hex[:24]}"
         item_id = f"item_{uuid.uuid4().hex[:24]}"
         created = int(time.time())
 
         if stream:
-            self._stream_codex_response(req_id, item_id, created, prompt, max_tokens, rep_pen)
+            self._stream_codex_response(req_id, item_id, created, prompt, max_tokens, rep_pen, tools, tool_choice)
         else:
-            self._sync_codex_response(req_id, item_id, created, prompt, max_tokens, rep_pen)
+            self._sync_codex_response(req_id, item_id, created, prompt, max_tokens, rep_pen, tools, tool_choice)
 
     def _handle_completions(self) -> None:
         """Handle /v1/completions."""
@@ -1527,19 +1539,33 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         prompt: str,
         max_tokens: int,
         repetition_penalty: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> None:
         """Execute Anthropic completion and send JSON response."""
+        from llmrt.server.tool_calls import parse_tool_output
         full_text, telem, token_count = self.engine.generate_sync(
             prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
         )
+        text, calls = parse_tool_output(full_text, tools or [], tool_choice)
         prompt_tokens = self.engine.count_tokens(prompt)
+        content: list[dict[str, Any]] = []
+        if text:
+            content.append({"type": "text", "text": text})
+        for call in calls:
+            content.append({
+                "type": "tool_use",
+                "id": "toolu_" + call["id"].removeprefix("call_"),
+                "name": call["name"],
+                "input": call["arguments"],
+            })
         payload = {
             "id": req_id,
             "type": "message",
             "role": "assistant",
             "model": self.engine.model_name,
-            "content": [{"type": "text", "text": full_text}],
-            "stop_reason": "end_turn",
+            "content": content or [{"type": "text", "text": ""}],
+            "stop_reason": "tool_use" if calls else "end_turn",
             "stop_sequence": None,
             "usage": {
                 "input_tokens": prompt_tokens,
@@ -1554,8 +1580,57 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         prompt: str,
         max_tokens: int,
         repetition_penalty: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> None:
         """Stream Anthropic tokens for Claude Code."""
+        from llmrt.server.tool_calls import parse_tool_output
+        # Buffer tool-enabled turns so no text is sent before we know whether
+        # the model emitted a structured tool request. Plain chat remains token streamed.
+        if tools:
+            generated, _, token_count = self.engine.generate_sync(
+                prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+            )
+            text, calls = parse_tool_output(generated, tools, tool_choice)
+            prompt_tokens = self.engine.count_tokens(prompt)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self._send_cors_headers()
+            self.end_headers()
+            self.close_connection = True
+
+            def send_event(event_type: str, data: dict[str, Any]) -> None:
+                self.wfile.write(f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            try:
+                send_event("message_start", {"type": "message_start", "message": {
+                    "id": req_id, "type": "message", "role": "assistant", "content": [],
+                    "model": self.engine.model_name, "stop_reason": None, "stop_sequence": None,
+                    "usage": {"input_tokens": prompt_tokens, "output_tokens": 1},
+                }})
+                index = 0
+                if text:
+                    send_event("content_block_start", {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}})
+                    send_event("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}})
+                    send_event("content_block_stop", {"type": "content_block_stop", "index": index})
+                    index += 1
+                for call in calls:
+                    tool_id = "toolu_" + call["id"].removeprefix("call_")
+                    send_event("content_block_start", {"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": tool_id, "name": call["name"], "input": {}}})
+                    arg_text = json.dumps(call["arguments"], ensure_ascii=False)
+                    send_event("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": arg_text}})
+                    send_event("content_block_stop", {"type": "content_block_stop", "index": index})
+                    index += 1
+                send_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None}, "usage": {"output_tokens": token_count}})
+                send_event("message_stop", {"type": "message_stop"})
+            except (BrokenPipeError, ConnectionResetError):
+                logger.debug("Client disconnected during Anthropic tool stream")
+            return
+
         prompt_tokens = self.engine.count_tokens(prompt)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1635,32 +1710,35 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         prompt: str,
         max_tokens: int,
         repetition_penalty: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> None:
         """Execute Codex /v1/responses request and send JSON response."""
+        from llmrt.server.tool_calls import parse_tool_output
         full_text, telem, token_count = self.engine.generate_sync(
             prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
         )
+        text, calls = parse_tool_output(full_text, tools or [], tool_choice)
         prompt_tokens = self.engine.count_tokens(prompt)
+        output: list[dict[str, Any]] = []
+        if text:
+            output.append({
+                "id": item_id, "type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": text}],
+            })
+        for call in calls:
+            output.append({
+                "id": "fc_" + call["id"].removeprefix("call_"), "call_id": call["id"], "type": "function_call",
+                "status": "completed", "name": call["name"],
+                "arguments": json.dumps(call["arguments"], ensure_ascii=False),
+            })
         payload = {
             "id": req_id,
             "object": "response",
             "created_at": created,
             "status": "completed",
             "model": self.engine.model_name or "default",
-            "output": [
-                {
-                    "id": item_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [
-                        {
-                            "type": "output_text",
-                            "text": full_text,
-                        }
-                    ],
-                }
-            ],
+            "output": output or [{"id": item_id, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": ""}]}],
             "usage": {
                 "input_tokens": prompt_tokens,
                 "output_tokens": token_count,
@@ -1677,8 +1755,15 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         prompt: str,
         max_tokens: int,
         repetition_penalty: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> None:
         """Stream Codex /v1/responses Server-Sent Events."""
+        if tools:
+            self._stream_codex_tool_response(
+                req_id, item_id, created, prompt, max_tokens, repetition_penalty, tools, tool_choice
+            )
+            return
         prompt_tokens = self.engine.count_tokens(prompt)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1801,6 +1886,74 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             logger.debug("Client disconnected during Codex stream")
         except Exception as e:
             logger.error("Error during Codex streaming: %s", e)
+
+    def _stream_codex_tool_response(
+        self,
+        req_id: str,
+        item_id: str,
+        created: int,
+        prompt: str,
+        max_tokens: int,
+        repetition_penalty: float | None,
+        tools: list[dict[str, Any]],
+        tool_choice: Any,
+    ) -> None:
+        """Buffer a tool-enabled response, then emit text or function-call SSE items."""
+        from llmrt.server.tool_calls import parse_tool_output
+        generated, _, token_count = self.engine.generate_sync(
+            prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+        )
+        text, calls = parse_tool_output(generated, tools, tool_choice)
+        prompt_tokens = self.engine.count_tokens(prompt)
+        output: list[dict[str, Any]] = []
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self._send_cors_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        def emit(event: str, payload: dict[str, Any]) -> None:
+            self.wfile.write(f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            emit("response.created", {"type": "response.created", "response": {
+                "id": req_id, "object": "response", "created_at": created,
+                "status": "in_progress", "model": self.engine.model_name or "default", "output": [],
+            }})
+            output_index = 0
+            if text:
+                message = {"id": item_id, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": text}]}
+                output.append(message)
+                emit("response.output_item.added", {"type": "response.output_item.added", "output_index": output_index, "item": {**message, "status": "in_progress", "content": []}})
+                emit("response.content_part.added", {"type": "response.content_part.added", "output_index": output_index, "content_index": 0, "part": {"type": "output_text", "text": ""}})
+                emit("response.output_text.delta", {"type": "response.output_text.delta", "item_id": item_id, "output_index": output_index, "content_index": 0, "delta": text})
+                emit("response.output_text.done", {"type": "response.output_text.done", "item_id": item_id, "output_index": output_index, "content_index": 0, "text": text})
+                emit("response.content_part.done", {"type": "response.content_part.done", "item_id": item_id, "output_index": output_index, "content_index": 0, "part": {"type": "output_text", "text": text}})
+                emit("response.output_item.done", {"type": "response.output_item.done", "output_index": output_index, "item": message})
+                output_index += 1
+            for call in calls:
+                args = json.dumps(call["arguments"], ensure_ascii=False)
+                item_id = "fc_" + call["id"].removeprefix("call_")
+                function_item = {"id": item_id, "call_id": call["id"], "type": "function_call", "status": "completed", "name": call["name"], "arguments": args}
+                output.append(function_item)
+                emit("response.output_item.added", {"type": "response.output_item.added", "output_index": output_index, "item": {**function_item, "status": "in_progress", "arguments": ""}})
+                emit("response.function_call_arguments.delta", {"type": "response.function_call_arguments.delta", "item_id": item_id, "output_index": output_index, "delta": args})
+                emit("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": item_id, "output_index": output_index, "arguments": args})
+                emit("response.output_item.done", {"type": "response.output_item.done", "output_index": output_index, "item": function_item})
+                output_index += 1
+            if not output:
+                output = [{"id": item_id, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": ""}]}]
+            emit("response.completed", {"type": "response.completed", "response": {
+                "id": req_id, "object": "response", "created_at": created, "status": "completed",
+                "model": self.engine.model_name or "default", "output": output,
+                "usage": {"input_tokens": prompt_tokens, "output_tokens": token_count, "total_tokens": prompt_tokens + token_count},
+            }})
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected during Codex tool stream")
 
     def _stream_chat_response(
         self,

@@ -1383,7 +1383,7 @@ def get_web_ui_html() -> str:
 export ANTHROPIC_API_KEY="llmrt"
 claude</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
         <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">
-          llmrt implements text responses and streaming on Anthropic's <code>/v1/messages</code>. Tool-use blocks are not currently implemented, so this is not yet a full Claude Code agent integration.
+          llmrt returns recognized model tool requests as Anthropic <code>tool_use</code> blocks. Claude Code runs its own tools and returns results to llmrt; shell and filesystem operations are not run by the server. Tool selection depends on the loaded model following the supplied tool schema and prompt.
         </p>
         <div style="margin-top: 14px; padding: 12px; border-radius: 8px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border);">
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
@@ -1407,6 +1407,7 @@ wire_api = "responses"</code><button class="copy-code-btn" onclick="copySnippet(
         <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">
           Add this definition to your user configuration at <code>~/.codex/config.toml</code>.<br>
           <em>Important:</em> Codex requires <code>wire_api = "responses"</code> and rejects Chat Completions endpoints. Codex also ignores provider configurations in project-local config files for security. llmrt provides dedicated <code>/v1/responses</code> streaming and will never silently edit your personal config files.
+          When a model requests a function, llmrt returns a Responses API <code>function_call</code>; Codex executes the tool and sends the result back. llmrt does not run shell or filesystem commands.
         </p>
         <div style="margin-top: 14px; padding: 12px; border-radius: 8px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border);">
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
@@ -2563,7 +2564,7 @@ for chunk in stream:
           updateBenchmarkModelTag();
           pollTelemetry();
 
-          appendNotice('assistant', `✅ <strong>${data.model}</strong> loaded successfully with ${budgetGb.toFixed(1)} GB device memory limit. You can now chat or run benchmarks. API clients can connect, but agent tool calling is not yet supported.`);
+          appendNotice('assistant', `✅ <strong>${data.model}</strong> loaded successfully with ${budgetGb.toFixed(1)} GB device memory limit. You can now chat, run benchmarks, or connect a client that uses the supported tool-call APIs.`);
           setTimeout(() => {
             loadBtn.disabled = false;
             updateLoadedState(true, data.model, budgetGb);
