@@ -21,17 +21,41 @@ class MLXModelAdapter:
         model_path: str | Path,
         model: Any = None,
         tokenizer: Any = None,
+        device_capacity_bytes: int = 0,
+        kv_budget_bytes: int | None = None,
     ):
         self.model_path = str(model_path)
         self.multi_layer_decoder = None
         self.total_generated_tokens = 0
+        self.device_capacity_bytes = int(device_capacity_bytes or 0)
+        self.kv_budget_bytes = int(kv_budget_bytes) if kv_budget_bytes else None
+
+        # Apply device memory budget via MLX runtime
+        if self.device_capacity_bytes > 0:
+            try:
+                import mlx.core as mx
+                lim = self.device_capacity_bytes
+                if hasattr(mx, "set_memory_limit"):
+                    mx.set_memory_limit(lim)
+                elif hasattr(mx.metal, "set_memory_limit"):
+                    mx.metal.set_memory_limit(lim)
+                c_lim = max(256 * 1024 * 1024, min(2 * 1024 * 1024 * 1024, int(lim * 0.10)))
+                if hasattr(mx, "set_cache_limit"):
+                    mx.set_cache_limit(c_lim)
+                elif hasattr(mx.metal, "set_cache_limit"):
+                    mx.metal.set_cache_limit(c_lim)
+            except Exception:
+                pass
 
         if model is not None and tokenizer is not None:
             self.model = model
             self.tokenizer = tokenizer
         else:
             import mlx_lm
-            logger.info("Loading MLX model via MLXModelAdapter from %s", self.model_path)
+            logger.info("Loading MLX model via MLXModelAdapter from %s (budget: %.2f GB, kv_budget: %s MB)",
+                        self.model_path,
+                        self.device_capacity_bytes / (1024 ** 3) if self.device_capacity_bytes else 0.0,
+                        f"{self.kv_budget_bytes / (1024 ** 2):.1f}" if self.kv_budget_bytes else "unlimited")
             self.model, self.tokenizer = mlx_lm.load(self.model_path)
 
         # Inspect model config for metadata and estimate KV cache footprint
@@ -61,7 +85,7 @@ class MLXModelAdapter:
     @property
     def kv_stats(self) -> dict[str, Any]:
         return {
-            "kv_budget_bytes": None,
+            "kv_budget_bytes": self.kv_budget_bytes,
             "kv_allocated_bytes": self.last_kv_bytes,
             "kv_resident_bytes": self.last_kv_bytes,
             "kv_pending_evict_bytes": 0,
@@ -73,8 +97,18 @@ class MLXModelAdapter:
         return self.kv_stats
 
     @classmethod
-    def from_pretrained(cls, model_path: str | Path, **kwargs: Any) -> "MLXModelAdapter":
-        return cls(model_path=model_path)
+    def from_pretrained(
+        cls,
+        model_path: str | Path,
+        device_capacity_bytes: int = 0,
+        kv_budget_bytes: int | None = None,
+        **kwargs: Any,
+    ) -> "MLXModelAdapter":
+        return cls(
+            model_path=model_path,
+            device_capacity_bytes=device_capacity_bytes,
+            kv_budget_bytes=kv_budget_bytes,
+        )
 
     def generate_stream(
         self,
@@ -136,12 +170,25 @@ class MLXModelAdapter:
                 logits_processors=logits_processors,
             )
 
+            max_allowed_kv_tokens = None
+            if self.kv_budget_bytes and self._bytes_per_kv_token > 0:
+                max_allowed_kv_tokens = max(1, self.kv_budget_bytes // self._bytes_per_kv_token)
+
             for res in stream_gen:
                 self.total_generated_tokens += 1
                 gen_count += 1
                 self.last_kv_tokens = prompt_len + gen_count
                 if self._bytes_per_kv_token > 0:
                     self.last_kv_bytes = self.last_kv_tokens * self._bytes_per_kv_token
+
+                if max_allowed_kv_tokens and self.last_kv_tokens >= max_allowed_kv_tokens:
+                    logger.warning(
+                        "Hybrid model reached KV cache budget (%d bytes / %d tokens), terminating generation",
+                        self.kv_budget_bytes,
+                        max_allowed_kv_tokens,
+                    )
+                    break
+
                 text = res.text
                 if getattr(res, "finish_reason", None) == "length" and text.endswith("\ufffd"):
                     text = text.rstrip("\ufffd")

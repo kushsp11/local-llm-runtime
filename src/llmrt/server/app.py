@@ -77,6 +77,9 @@ class LLMRTEngine:
         self.pin_model: bool = False
         self.idle_ttl_minutes: int = 0
         self.last_activity_time: float = time.time()
+        self._stop_event = threading.Event()
+        self._idle_thread = threading.Thread(target=self._idle_worker, daemon=True, name="llmrt-idle-watcher")
+        self._idle_thread.start()
 
         if config.device_capacity_bytes > 0:
             try:
@@ -103,7 +106,11 @@ class LLMRTEngine:
             logger.info("Loading model for HTTP server: %s", config.model_path)
             if self._is_mlx_adapter_model(config.model_path):
                 from llmrt.execution.mlx_adapter import MLXModelAdapter
-                self.model = MLXModelAdapter.from_pretrained(config.model_path)
+                self.model = MLXModelAdapter.from_pretrained(
+                    config.model_path,
+                    device_capacity_bytes=config.device_capacity_bytes,
+                    kv_budget_bytes=config.kv_budget_bytes,
+                )
             else:
                 self.model = CausalLM.from_pretrained(
                     config.model_path,
@@ -190,16 +197,78 @@ class LLMRTEngine:
                 return True
         return False
 
+    def _idle_worker(self) -> None:
+        """Background daemon thread checking idle TTL independently of UI requests."""
+        while not self._stop_event.wait(5.0):
+            try:
+                self.check_idle_ttl()
+            except Exception as e:
+                logger.debug("Background idle watcher check failed: %s", e)
+
+    def stop(self) -> None:
+        """Stop background worker threads."""
+        self._stop_event.set()
+        if hasattr(self, "_idle_thread") and self._idle_thread.is_alive():
+            self._idle_thread.join(timeout=1.0)
+
     def switch_model(self, new_config: ServerConfig) -> None:
-        """Dynamically switch or reload the model and hardware configuration under thread lock."""
+        """Dynamically switch or reload the model and hardware configuration under thread lock.
+
+        Loads replacement into a temporary model object first to preserve the active
+        working model if loading fails.
+        """
         with self._lock:
-            if self.model is not None:
-                if hasattr(self.model, "close"):
+            # 1. Validate that model path exists
+            p = Path(new_config.model_path)
+            if not p.exists():
+                raise FileNotFoundError(f"Model path does not exist: {new_config.model_path}")
+
+            logger.info("Attempting to load replacement model: %s", new_config.model_path)
+
+            # Disambiguate and enrich model via HFModelResolver
+            resolved_profile = None
+            try:
+                from llmrt.models.hf_resolver import HFModelResolver
+                prof = HFModelResolver.resolve(new_config.model_path)
+                resolved_profile = prof
+                if prof.is_moe and prof.repetition_penalty > 1.0 and new_config.repetition_penalty == 1.0:
+                    new_config.repetition_penalty = prof.repetition_penalty
+            except Exception as e:
+                logger.debug("HFModelResolver resolution skipped: %s", e)
+
+            # 2. Load into a temporary replacement model first
+            if self._is_mlx_adapter_model(new_config.model_path):
+                from llmrt.execution.mlx_adapter import MLXModelAdapter
+                new_model = MLXModelAdapter.from_pretrained(
+                    new_config.model_path,
+                    device_capacity_bytes=new_config.device_capacity_bytes,
+                    kv_budget_bytes=new_config.kv_budget_bytes,
+                )
+            else:
+                new_model = CausalLM.from_pretrained(
+                    new_config.model_path,
+                    device_capacity_bytes=new_config.device_capacity_bytes,
+                    kv_budget_bytes=new_config.kv_budget_bytes,
+                    backend_mode="runtime_mlx",
+                    execution_mode=new_config.execution_mode,
+                    enable_prefetch=True,
+                    prefetch_lookahead=1,
+                    quantize_weights=new_config.quantize_weights,
+                    quant_bits=new_config.quant_bits,
+                    quant_group_size=new_config.quant_group_size,
+                    enable_attention_sink=new_config.enable_attention_sink,
+                    sink_tokens=new_config.sink_tokens,
+                    sliding_window_size=new_config.sliding_window_size,
+                )
+
+            # 3. Success: retire previous model and flush Metal cache
+            old_model = self.model
+            if old_model is not None:
+                if hasattr(old_model, "close"):
                     try:
-                        self.model.close()
+                        old_model.close()
                     except Exception:
                         pass
-                self.model = None
 
             import gc
             for _ in range(3):
@@ -230,40 +299,12 @@ class LLMRTEngine:
             except Exception:
                 pass
 
-            logger.info("Switching model to: %s", new_config.model_path)
+            # 4. Swap active pointers
+            self.model = new_model
             self.config = new_config
             self.model_name = new_config.model_path
-
-            # Disambiguate and enrich model via HFModelResolver
-            try:
-                from llmrt.models.hf_resolver import HFModelResolver
-                prof = HFModelResolver.resolve(new_config.model_path)
-                self.model_profile = prof
-                if prof.is_moe and prof.repetition_penalty > 1.0 and new_config.repetition_penalty == 1.0:
-                    new_config.repetition_penalty = prof.repetition_penalty
-            except Exception as e:
-                logger.debug("HFModelResolver resolution skipped: %s", e)
-                self.model_profile = None
-
-            if self._is_mlx_adapter_model(new_config.model_path):
-                from llmrt.execution.mlx_adapter import MLXModelAdapter
-                self.model = MLXModelAdapter.from_pretrained(new_config.model_path)
-            else:
-                self.model = CausalLM.from_pretrained(
-                    new_config.model_path,
-                    device_capacity_bytes=new_config.device_capacity_bytes,
-                    kv_budget_bytes=new_config.kv_budget_bytes,
-                    backend_mode="runtime_mlx",
-                    execution_mode=new_config.execution_mode,
-                    enable_prefetch=True,
-                    prefetch_lookahead=1,
-                    quantize_weights=new_config.quantize_weights,
-                    quant_bits=new_config.quant_bits,
-                    quant_group_size=new_config.quant_group_size,
-                    enable_attention_sink=new_config.enable_attention_sink,
-                    sink_tokens=new_config.sink_tokens,
-                    sliding_window_size=new_config.sliding_window_size,
-                )
+            self.model_profile = resolved_profile
+            logger.info("Successfully switched model to: %s", new_config.model_path)
 
     def get_telemetry(self, elapsed: float = 0.0, tokens: int = 0) -> dict[str, Any]:
         """Extract current systems and scheduling telemetry."""
@@ -607,6 +648,7 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             parsed_path = "/"
 
         origin = self.headers.get("Origin", "")
+        # 1. Enforce cross-origin restriction
         if origin and not self._is_trusted_origin(origin) and not self._has_valid_api_key():
             logger.warning("Blocked untrusted cross-origin GET request to %s from Origin: %s", parsed_path, origin)
             self._send_json_error(
@@ -616,11 +658,33 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        # Serving Web UI and health check
         if parsed_path in ("/", "/index.html", "/ui"):
             self._handle_ui()
+            return
         elif parsed_path in ("/health", "/v1/health"):
             self._handle_health()
-        elif parsed_path == "/v1/models":
+            return
+
+        # 2. Protect management and telemetry GET routes against unauthenticated remote network exposure
+        if (
+            parsed_path.startswith("/api/")
+            or parsed_path.startswith("/v1/")
+        ):
+            if self.engine.config.host not in ("127.0.0.1", "localhost", "::1") and not self.engine.config.api_key:
+                client_ip = self.client_address[0] if self.client_address else ""
+                if client_ip not in ("127.0.0.1", "localhost", "::1"):
+                    logger.warning("Blocked unauthenticated remote network GET request to %s from %s", parsed_path, client_ip)
+                    self._send_json_error(403, "Remote network access requires an api_key configured on the server.")
+                    return
+
+        # 3. Enforce API key if configured
+        if self.engine.config.api_key:
+            if not self._has_valid_api_key():
+                self._send_json_error(401, "Invalid or missing Authorization header")
+                return
+
+        if parsed_path == "/v1/models":
             self._handle_models()
         elif parsed_path == "/api/models":
             self._handle_api_models()
@@ -822,33 +886,44 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         # Resolve defaults from settings manager for this model
         resolved = self.engine.settings_manager.resolve_settings_for_model(model_path)
 
-        budget_gb = float(body.get("budget_gb", resolved.budget_gb))
-        kv_budget_mb = float(body.get("kv_budget_mb", resolved.kv_budget_mb))
-        rep_pen = float(body.get("repetition_penalty", resolved.repetition_penalty))
+        try:
+            budget_gb = float(body.get("budget_gb", resolved.budget_gb))
+            if budget_gb <= 0.0 or budget_gb > 1024.0:
+                self._send_json_error(400, "budget_gb must be greater than 0 and at most 1024 GB")
+                return
+            kv_budget_mb = float(body.get("kv_budget_mb", resolved.kv_budget_mb))
+            if kv_budget_mb < 0.0 or kv_budget_mb > 1048576.0:
+                self._send_json_error(400, "kv_budget_mb must be non-negative and at most 1,048,576 MB")
+                return
+            rep_pen = float(body.get("repetition_penalty", resolved.repetition_penalty))
+            if rep_pen < 1.0 or rep_pen > 3.0:
+                self._send_json_error(400, "repetition_penalty must be between 1.0 and 3.0")
+                return
+            idle_ttl_minutes = int(body.get("idle_ttl_minutes", resolved.idle_ttl_minutes))
+            if idle_ttl_minutes < 0 or idle_ttl_minutes > 10080:
+                self._send_json_error(400, "idle_ttl_minutes must be between 0 and 10080 (7 days)")
+                return
+            quant_bits = int(body.get("quant_bits", resolved.quant_bits))
+            if quant_bits not in (4, 8):
+                self._send_json_error(400, "quant_bits must be either 4 or 8")
+                return
+            quant_group_size = int(body.get("quant_group_size", resolved.quant_group_size))
+            if quant_group_size not in (32, 64, 128):
+                self._send_json_error(400, "quant_group_size must be 32, 64, or 128")
+                return
+            speculative_k = int(body.get("speculative_k", resolved.speculative_k))
+            if speculative_k < 1 or speculative_k > 32:
+                self._send_json_error(400, "speculative_k must be between 1 and 32")
+                return
+        except (ValueError, TypeError) as val_err:
+            self._send_json_error(400, f"Invalid numeric parameter: {val_err}")
+            return
+
         mode = body.get("mode", body.get("execution_mode", resolved.execution_mode))
         quantize_weights = bool(body.get("quantize_weights", resolved.quantize_weights))
-        quant_bits = int(body.get("quant_bits", resolved.quant_bits))
-        quant_group_size = int(body.get("quant_group_size", resolved.quant_group_size))
         speculative = bool(body.get("speculative", resolved.speculative))
-        speculative_k = int(body.get("speculative_k", resolved.speculative_k))
         pin_model = bool(body.get("pin_model", resolved.pin_model))
-        idle_ttl_minutes = int(body.get("idle_ttl_minutes", resolved.idle_ttl_minutes))
         save_settings = bool(body.get("save_settings", True))
-
-        if save_settings:
-            self.engine.settings_manager.save_model_settings(model_path, {
-                "budget_gb": budget_gb,
-                "kv_budget_mb": kv_budget_mb,
-                "execution_mode": mode,
-                "quantize_weights": quantize_weights,
-                "quant_bits": quant_bits,
-                "quant_group_size": quant_group_size,
-                "speculative": speculative,
-                "speculative_k": speculative_k,
-                "repetition_penalty": rep_pen,
-                "pin_model": pin_model,
-                "idle_ttl_minutes": idle_ttl_minutes,
-            })
 
         new_config = dataclasses.replace(
             self.engine.config,
@@ -869,6 +944,23 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self.engine.pin_model = pin_model
             self.engine.idle_ttl_minutes = idle_ttl_minutes
             self.engine.record_activity()
+
+            # Save per-model settings ONLY after model switch succeeds
+            if save_settings:
+                self.engine.settings_manager.save_model_settings(model_path, {
+                    "budget_gb": budget_gb,
+                    "kv_budget_mb": kv_budget_mb,
+                    "execution_mode": mode,
+                    "quantize_weights": quantize_weights,
+                    "quant_bits": quant_bits,
+                    "quant_group_size": quant_group_size,
+                    "speculative": speculative,
+                    "speculative_k": speculative_k,
+                    "repetition_penalty": rep_pen,
+                    "pin_model": pin_model,
+                    "idle_ttl_minutes": idle_ttl_minutes,
+                })
+
             self._send_json_response(200, {
                 "status": "ok",
                 "message": f"Successfully loaded {Path(model_path).name} ({budget_gb:.1f} GB device memory limit)",
@@ -1355,6 +1447,11 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if body is None:
             return
 
+        err = self._validate_generation_params(body)
+        if err:
+            self._send_json_error(400, err)
+            return
+
         messages = body.get("messages")
         if not messages or not isinstance(messages, list):
             self._send_json_error(400, "Field 'messages' must be a non-empty list of message dicts")
@@ -1405,6 +1502,11 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         body = self._read_json_body()
         if body is None:
+            return
+
+        err = self._validate_generation_params(body)
+        if err:
+            self._send_json_error(400, err)
             return
 
         from llmrt.server.tool_calls import anthropic_messages, normalize_tools
@@ -1482,6 +1584,11 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if body is None:
             return
 
+        err = self._validate_generation_params(body)
+        if err:
+            self._send_json_error(400, err)
+            return
+
         instructions = body.get("instructions")
         input_val = body.get("input")
         if not input_val and not instructions:
@@ -1528,6 +1635,11 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         body = self._read_json_body()
         if body is None:
+            return
+
+        err = self._validate_generation_params(body)
+        if err:
+            self._send_json_error(400, err)
             return
 
         prompt = body.get("prompt")
@@ -2268,18 +2380,81 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     # I/O Utilities
     # -------------------------------------------------------------------------
 
+    MAX_REQUEST_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MB limit
+
     def _read_json_body(self) -> dict[str, Any] | None:
-        """Parse incoming JSON request body."""
+        """Parse incoming JSON request body with size bounds and dictionary type enforcement."""
         try:
-            content_length = int(self.headers.get("Content-Length", 0))
+            length_header = self.headers.get("Content-Length")
+            if length_header is None:
+                self._send_json_error(411, "Length Required: Missing Content-Length header")
+                return None
+            try:
+                content_length = int(length_header)
+            except ValueError:
+                self._send_json_error(400, "Invalid Content-Length header")
+                return None
+
             if content_length <= 0:
                 self._send_json_error(400, "Empty request body")
                 return None
+
+            if content_length > self.MAX_REQUEST_BODY_BYTES:
+                self._send_json_error(
+                    413,
+                    f"Request payload exceeds size limit of {self.MAX_REQUEST_BODY_BYTES} bytes ({content_length} bytes received)",
+                )
+                return None
+
             body_bytes = self.rfile.read(content_length)
-            return json.loads(body_bytes.decode("utf-8"))
+            if len(body_bytes) < content_length:
+                self._send_json_error(400, f"Incomplete body received: expected {content_length} bytes, got {len(body_bytes)}")
+                return None
+
+            parsed = json.loads(body_bytes.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                self._send_json_error(400, f"Expected a JSON object as the request payload, got {type(parsed).__name__}")
+                return None
+
+            return parsed
         except Exception as e:
             self._send_json_error(400, f"Malformed JSON: {e}")
             return None
+
+    def _validate_generation_params(self, body: dict[str, Any]) -> str | None:
+        """Validate numeric ranges for generation and token parameters."""
+        max_tok = (
+            body.get("max_tokens")
+            or body.get("max_new_tokens")
+            or body.get("max_completion_tokens")
+            or body.get("max_output_tokens")
+        )
+
+        if max_tok is not None:
+            if not isinstance(max_tok, int) or isinstance(max_tok, bool) or max_tok <= 0 or max_tok > 131072:
+                return "max_tokens must be an integer between 1 and 131,072"
+
+        temp = body.get("temperature")
+        if temp is not None:
+            if not isinstance(temp, (int, float)) or isinstance(temp, bool) or temp < 0.0 or temp > 2.0:
+                return "temperature must be a number between 0.0 and 2.0"
+
+        top_p = body.get("top_p")
+        if top_p is not None:
+            if not isinstance(top_p, (int, float)) or isinstance(top_p, bool) or top_p < 0.0 or top_p > 1.0:
+                return "top_p must be a number between 0.0 and 1.0"
+
+        top_k = body.get("top_k")
+        if top_k is not None:
+            if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 0:
+                return "top_k must be a non-negative integer"
+
+        rep_pen = body.get("repetition_penalty")
+        if rep_pen is not None:
+            if not isinstance(rep_pen, (int, float)) or isinstance(rep_pen, bool) or rep_pen < 1.0 or rep_pen > 3.0:
+                return "repetition_penalty must be a number between 1.0 and 3.0"
+
+        return None
 
     def _telem_to_headers(self, telem: dict[str, Any]) -> dict[str, str]:
         """Convert telemetry dict to custom HTTP headers."""
@@ -2367,6 +2542,14 @@ def create_server(
 
     class ReusableThreadingServer(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
+
+        def server_close(self):
+            if hasattr(engine, "stop"):
+                try:
+                    engine.stop()
+                except Exception:
+                    pass
+            super().server_close()
 
         def handle_error(self, request, client_address):
             exc_type, exc_val, _ = sys.exc_info()

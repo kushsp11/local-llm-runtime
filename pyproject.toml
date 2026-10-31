@@ -3,10 +3,28 @@ name = "local-llm-runtime"
 version = "0.1.0"
 description = "SSD/RAM/GPU-aware local LLM runtime prototype"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "numpy>=1.24.0",
+    "tokenizers>=0.15.0",
+    "huggingface_hub>=0.20.0",
+    "tqdm>=4.65.0",
+]
 
 [project.optional-dependencies]
-apple-silicon = ["mlx>=0.30.0"]
+apple-silicon = [
+    "mlx>=0.30.0",
+    "mlx-lm>=0.20.0",
+]
+dev = [
+    "pytest>=7.0.0",
+    "httpx>=0.25.0",
+]
+all = [
+    "mlx>=0.30.0",
+    "mlx-lm>=0.20.0",
+    "pytest>=7.0.0",
+    "httpx>=0.25.0",
+]
 
 [project.scripts]
 llmrt = "llmrt.cli.main:main"

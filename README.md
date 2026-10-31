@@ -33,10 +33,15 @@ When running models locally, available accelerator memory is often the hard bott
 git clone https://github.com/kushsp11/local-llm-runtime.git
 cd local-llm-runtime
 
-# Create virtual environment and install
+# Create virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
+
+# Install base package (includes numpy, tokenizers, huggingface_hub, tqdm)
 pip install -e .
+
+# On Apple Silicon (macOS), install MLX and mlx-lm for GPU acceleration and hybrid/MoE models:
+pip install -e ".[apple-silicon]"
 ```
 
 ### 2. Download a Model (Optional)

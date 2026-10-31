@@ -239,13 +239,21 @@ class SafetensorsParser:
 
         index_path = directory / "model.safetensors.index.json"
         shard_files: list[Path] = []
+        weight_map: dict[str, str] = {}
 
         if index_path.exists():
             try:
                 index_data = json.loads(index_path.read_text())
                 weight_map = index_data.get("weight_map", {})
                 shard_names = sorted(set(weight_map.values()))
-                shard_files = [directory / name for name in shard_names if (directory / name).exists()]
+                missing_shards = [name for name in shard_names if not (directory / name).exists()]
+                if missing_shards:
+                    raise FileNotFoundError(
+                        f"Incomplete sharded model in {directory}: missing indexed shard(s) {missing_shards}"
+                    )
+                shard_files = [directory / name for name in shard_names]
+            except FileNotFoundError:
+                raise
             except Exception as e:
                 logger.warning("Failed to parse index at %s: %s", index_path, e)
 
@@ -282,6 +290,15 @@ class SafetensorsParser:
                     raise SafetensorsParseError(f"Duplicate tensor name '{t.name}' across shards in {directory}")
                 seen_names.add(t.name)
                 all_tensors.append(t)
+
+        if weight_map:
+            missing_tensors = set(weight_map.keys()) - seen_names
+            if missing_tensors:
+                sample = sorted(list(missing_tensors))[:5]
+                raise SafetensorsParseError(
+                    f"Model manifest incomplete in {directory}: {len(missing_tensors)} tensor(s) "
+                    f"from index weight_map missing in parsed shards (e.g. {sample})"
+                )
 
         m_name = model_name or directory.name
         return ModelManifest(

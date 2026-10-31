@@ -7,9 +7,58 @@ and execution in its own tool environment.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def validate_tool_arguments(args: Any, schema: dict[str, Any]) -> tuple[bool, str | None]:
+    """Validate parsed tool arguments against a JSON schema."""
+    if not isinstance(args, dict):
+        return False, "Tool arguments must be a JSON object (dictionary)"
+
+    if not isinstance(schema, dict) or not schema:
+        return True, None
+
+    # 1. Required fields
+    required = schema.get("required", [])
+    if isinstance(required, list):
+        for req in required:
+            if req not in args:
+                return False, f"Missing required property: '{req}'"
+
+    # 2. Property types & enum constraints
+    props = schema.get("properties", {})
+    if isinstance(props, dict):
+        for key, val in args.items():
+            if key not in props:
+                continue
+            prop_def = props[key]
+            if not isinstance(prop_def, dict):
+                continue
+
+            expected_type = prop_def.get("type")
+            if expected_type == "string" and not isinstance(val, str):
+                return False, f"Property '{key}' expected string, got {type(val).__name__}"
+            elif expected_type == "integer" and (not isinstance(val, int) or isinstance(val, bool)):
+                return False, f"Property '{key}' expected integer, got {type(val).__name__}"
+            elif expected_type == "number" and (not isinstance(val, (int, float)) or isinstance(val, bool)):
+                return False, f"Property '{key}' expected number, got {type(val).__name__}"
+            elif expected_type == "boolean" and not isinstance(val, bool):
+                return False, f"Property '{key}' expected boolean, got {type(val).__name__}"
+            elif expected_type == "array" and not isinstance(val, list):
+                return False, f"Property '{key}' expected array, got {type(val).__name__}"
+            elif expected_type == "object" and not isinstance(val, dict):
+                return False, f"Property '{key}' expected object, got {type(val).__name__}"
+
+            if "enum" in prop_def and isinstance(prop_def["enum"], list):
+                if val not in prop_def["enum"]:
+                    return False, f"Property '{key}' value {val!r} not in allowed enum {prop_def['enum']}"
+
+    return True, None
 
 
 def normalize_tools(tools: Any, api: str) -> list[dict[str, Any]]:
@@ -68,24 +117,38 @@ def parse_tool_output(
     """Extract validated tagged JSON calls; preserve ordinary text verbatim."""
     if not tools:
         return output.strip(), []
-    allowed = {tool["name"] for tool in tools}
+    tools_by_name = {tool["name"]: tool for tool in tools if "name" in tool}
+    allowed = set(tools_by_name.keys())
     calls: list[dict[str, Any]] = []
     spans: list[tuple[int, int]] = []
     pattern = re.compile(
         r"<tool_call>(.*?)</tool_call>"
         r"|<\|tool_call\|>(.*?)(?:<\|/tool_call\|>|$)"
         r"|\[TOOL_CALLS\]\s*(\[.*?\])"
-        r"|<｜tool▁call▁begin｜>(.*?)<｜tool▁call▁end｜>",
+        r"|<｜tool▁call▁begin｜>(.*?)<｜tool▁call▁end｜>"
+        r"|<\|action_start\|><\|plugin\|>(.*?)<\|action_end\|>",
         re.DOTALL,
     )
     for match in pattern.finditer(output):
         raw = next((g for g in match.groups() if g is not None), "").strip()
+
+        # Strip markdown code blocks like ```json ... ``` inside tool calls
+        if raw.startswith("```"):
+            lines = raw.splitlines()
+            if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+                raw = "\n".join(lines[1:-1]).strip()
+
         # DeepSeek's native tool-call form places the function name before a
         # separator and JSON arguments after it.
         if "<｜tool▁sep｜>" in raw:
             name, raw_args = raw.split("<｜tool▁sep｜>", 1)
+            raw_args = raw_args.strip()
+            if raw_args.startswith("```"):
+                lines = raw_args.splitlines()
+                if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+                    raw_args = "\n".join(lines[1:-1]).strip()
             try:
-                parsed = {"name": name.strip(), "arguments": json.loads(raw_args.strip())}
+                parsed = {"name": name.strip(), "arguments": json.loads(raw_args)}
             except json.JSONDecodeError:
                 continue
         else:
@@ -99,7 +162,7 @@ def parse_tool_output(
             if not isinstance(item, dict):
                 continue
             name = item.get("name") or item.get("function", {}).get("name")
-            args = item.get("arguments", item.get("input", {}))
+            args = item.get("arguments", item.get("parameters", item.get("input", {})))
             if isinstance(args, str):
                 try:
                     args = json.loads(args)
@@ -112,6 +175,15 @@ def parse_tool_output(
                 required_name = choice.get("name")
             if name not in allowed or (required_name and name != required_name) or not isinstance(args, dict):
                 continue
+
+            # Validate against tool's JSON schema
+            tool_def = tools_by_name.get(name, {})
+            schema = tool_def.get("input_schema", {})
+            is_valid, err_msg = validate_tool_arguments(args, schema)
+            if not is_valid:
+                logger.warning("Tool call '%s' failed schema validation: %s", name, err_msg)
+                continue
+
             parsed_calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "name": name, "arguments": args})
         if parsed_calls:
             calls.extend(parsed_calls)
