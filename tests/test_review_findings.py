@@ -139,13 +139,45 @@ def test_safetensors_missing_indexed_tensor(tmp_path):
 
 
 def test_failed_model_switch_preserves_active_model_and_settings(tmp_path):
+    from tests.fixtures import create_synthetic_safetensors_file
+
+    # 1. Setup real synthetic model_a on disk
+    model_a_dir = tmp_path / "model_a"
+    model_a_dir.mkdir()
+    (model_a_dir / "config.json").write_text(json.dumps({
+        "model_type": "llama",
+        "vocab_size": 32000,
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "intermediate_size": 128,
+    }))
+    create_synthetic_safetensors_file(
+        model_a_dir / "model.safetensors",
+        tensors={"model.embed_tokens.weight": {"dtype": "F32", "shape": [4, 4]}},
+    )
+
+    # 2. Setup model_b directory which has config.json but corrupt safetensors file
+    # This will pass early path/config validation in app.py, but fail during model loading instantiation!
+    model_b_dir = tmp_path / "model_b"
+    model_b_dir.mkdir()
+    (model_b_dir / "config.json").write_text(json.dumps({
+        "model_type": "llama",
+        "vocab_size": 32000,
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "intermediate_size": 128,
+    }))
+    (model_b_dir / "model.safetensors").write_bytes(b"corrupt header safetensors payload")
+
     port = get_free_port()
     cfg = ServerConfig(
         host="127.0.0.1",
         port=port,
-        model_path="initial-model",
+        model_path=str(model_a_dir),
     )
-    initial_model = MockModel("initial-model")
+    initial_model = MockModel("model_a")
     engine = LLMRTEngine(cfg, model=initial_model)
     server = create_server(cfg, engine=engine)
 
@@ -156,21 +188,25 @@ def test_failed_model_switch_preserves_active_model_and_settings(tmp_path):
     base_url = f"http://127.0.0.1:{port}"
     try:
         with httpx.Client(base_url=base_url) as client:
-            # Save valid initial settings
-            client.post("/api/models/load", json={"model_path": "initial-model", "budget_gb": 4.0})
+            # Save valid initial settings for model_a
+            res_a = client.post("/api/models/load", json={"model_path": str(model_a_dir), "budget_gb": 4.0})
+            assert res_a.status_code == 200
+            data_a = engine.settings_manager.to_dict()
+            assert "model_a" in data_a.get("per_model_settings", {})
 
-            # Attempt to switch to an invalid/non-existent model
-            res = client.post("/api/models/load", json={"model_path": "/nonexistent/invalid_path", "budget_gb": 99.0})
-            assert res.status_code == 400 or res.status_code == 500
+            # Attempt to switch to model_b (fails during instantiation)
+            res_b = client.post("/api/models/load", json={"model_path": str(model_b_dir), "budget_gb": 8.0})
+            assert res_b.status_code == 500
 
             # Verify initial model is STILL active and NOT closed
             assert engine.model is initial_model
             assert initial_model.closed is False
-            assert engine.model_name == "initial-model"
+            assert engine.model_name == str(model_a_dir)
 
-            # Verify settings for nonexistent model were NOT persisted
-            data = engine.settings_manager.to_dict()
-            assert "/nonexistent/invalid_path" not in data.get("model_settings", {})
+            # Verify settings for model_b were NOT persisted in per_model_settings
+            data_b = engine.settings_manager.to_dict()
+            assert "model_b" not in data_b.get("per_model_settings", {})
+            assert "model_a" in data_b.get("per_model_settings", {})
     finally:
         server.shutdown()
         server.server_close()
@@ -220,9 +256,19 @@ def test_unbounded_and_non_dict_request_body_rejected():
                     b"Host: 127.0.0.1\r\n"
                     b"Content-Type: application/json\r\n"
                     b"Content-Length: 20000000\r\n\r\n"
+                    + b"x" * 1024
                 )
                 s.sendall(req)
-                resp = s.recv(4096)
+                resp = b""
+                s.settimeout(2.0)
+                while True:
+                    try:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        resp += chunk
+                    except socket.timeout:
+                        break
                 assert b"413" in resp
                 assert b"exceeds size limit" in resp.lower()
     finally:
@@ -344,15 +390,34 @@ def test_tool_call_schema_validation():
     schema = {
         "type": "object",
         "properties": {
-            "query": {"type": "string"},
-            "limit": {"type": "integer"},
+            "query": {"type": "string", "minLength": 2},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
             "is_active": {"type": "boolean"},
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+            "nested": {
+                "type": "object",
+                "properties": {
+                    "sub_id": {"type": "integer"},
+                },
+                "required": ["sub_id"],
+                "additionalProperties": False,
+            },
         },
         "required": ["query"],
+        "additionalProperties": False,
     }
 
     # 1. Valid arguments
-    valid, err = validate_tool_arguments({"query": "apple silicon", "limit": 5, "is_active": True}, schema)
+    valid, err = validate_tool_arguments({
+        "query": "apple silicon",
+        "limit": 5,
+        "is_active": True,
+        "tags": ["a", "b"],
+        "nested": {"sub_id": 42},
+    }, schema)
     assert valid is True
     assert err is None
 
@@ -364,12 +429,47 @@ def test_tool_call_schema_validation():
     # 3. Type mismatch: integer where string expected
     valid, err = validate_tool_arguments({"query": 12345}, schema)
     assert valid is False
-    assert "expected string" in err
+    assert "expected type 'string'" in err
 
     # 4. Type mismatch: boolean where integer expected (in Python bool is subclass of int)
     valid, err = validate_tool_arguments({"query": "test", "limit": True}, schema)
     assert valid is False
-    assert "expected integer" in err
+    assert "expected type 'integer'" in err
+
+    # 5. additionalProperties: False rejection on top-level
+    valid, err = validate_tool_arguments({"query": "test", "unexpected_field": "val"}, schema)
+    assert valid is False
+    assert "Additional property 'unexpected_field' is not allowed" in err
+
+    # 6. additionalProperties: False rejection on nested object
+    valid, err = validate_tool_arguments({
+        "query": "test",
+        "nested": {"sub_id": 1, "extra_nested": "val"},
+    }, schema)
+    assert valid is False
+    assert "nested.extra_nested" in err and "is not allowed" in err
+
+    # 7. Array items type mismatch
+    valid, err = validate_tool_arguments({
+        "query": "test",
+        "tags": ["valid", 123],
+    }, schema)
+    assert valid is False
+    assert "expected type 'string'" in err
+
+    # 8. Numeric range constraint (minimum / maximum)
+    valid, err = validate_tool_arguments({"query": "test", "limit": 0}, schema)
+    assert valid is False
+    assert "less than minimum" in err
+
+    valid, err = validate_tool_arguments({"query": "test", "limit": 101}, schema)
+    assert valid is False
+    assert "greater than maximum" in err
+
+    # 9. String minLength constraint
+    valid, err = validate_tool_arguments({"query": "a"}, schema)
+    assert valid is False
+    assert "shorter than minLength" in err
 
 
 def test_tool_call_native_and_fenced_parsing():

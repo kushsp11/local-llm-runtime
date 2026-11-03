@@ -21,6 +21,7 @@ import dataclasses
 import http.server
 import json
 import logging
+import math
 import sys
 import threading
 import time
@@ -214,8 +215,8 @@ class LLMRTEngine:
     def switch_model(self, new_config: ServerConfig) -> None:
         """Dynamically switch or reload the model and hardware configuration under thread lock.
 
-        Loads replacement into a temporary model object first to preserve the active
-        working model if loading fails.
+        Pre-validates replacement files, clears the active model first so memory limits are
+        not exceeded on memory-constrained systems, and automatically rolls back if loading fails.
         """
         with self._lock:
             # 1. Validate that model path exists
@@ -223,7 +224,11 @@ class LLMRTEngine:
             if not p.exists():
                 raise FileNotFoundError(f"Model path does not exist: {new_config.model_path}")
 
-            logger.info("Attempting to load replacement model: %s", new_config.model_path)
+            cfg_file = p / "config.json"
+            if not cfg_file.exists():
+                raise FileNotFoundError(f"Missing config.json in model directory: {new_config.model_path}")
+
+            logger.info("Attempting to switch to replacement model: %s", new_config.model_path)
 
             # Disambiguate and enrich model via HFModelResolver
             resolved_profile = None
@@ -236,39 +241,20 @@ class LLMRTEngine:
             except Exception as e:
                 logger.debug("HFModelResolver resolution skipped: %s", e)
 
-            # 2. Load into a temporary replacement model first
-            if self._is_mlx_adapter_model(new_config.model_path):
-                from llmrt.execution.mlx_adapter import MLXModelAdapter
-                new_model = MLXModelAdapter.from_pretrained(
-                    new_config.model_path,
-                    device_capacity_bytes=new_config.device_capacity_bytes,
-                    kv_budget_bytes=new_config.kv_budget_bytes,
-                )
-            else:
-                new_model = CausalLM.from_pretrained(
-                    new_config.model_path,
-                    device_capacity_bytes=new_config.device_capacity_bytes,
-                    kv_budget_bytes=new_config.kv_budget_bytes,
-                    backend_mode="runtime_mlx",
-                    execution_mode=new_config.execution_mode,
-                    enable_prefetch=True,
-                    prefetch_lookahead=1,
-                    quantize_weights=new_config.quantize_weights,
-                    quant_bits=new_config.quant_bits,
-                    quant_group_size=new_config.quant_group_size,
-                    enable_attention_sink=new_config.enable_attention_sink,
-                    sink_tokens=new_config.sink_tokens,
-                    sliding_window_size=new_config.sliding_window_size,
-                )
-
-            # 3. Success: retire previous model and flush Metal cache
+            # Preserve previous model state for rollback
             old_model = self.model
-            if old_model is not None:
-                if hasattr(old_model, "close"):
-                    try:
-                        old_model.close()
-                    except Exception:
-                        pass
+            old_config = self.config
+            old_name = self.model_name
+            old_profile = getattr(self, "model_profile", None)
+
+            # Release previous model weights first so both models do not compete for
+            # memory on devices where only one model fits under the allocation budget
+            if old_model is not None and hasattr(old_model, "close"):
+                try:
+                    old_model.close()
+                except Exception:
+                    pass
+            self.model = None
 
             import gc
             for _ in range(3):
@@ -284,7 +270,7 @@ class LLMRTEngine:
                 elif hasattr(mx.metal, "reset_peak_memory"):
                     mx.metal.reset_peak_memory()
 
-                # Enforce Metal allocation budget and cache ceiling
+                # Enforce Metal allocation budget and cache ceiling for the new configuration
                 if new_config.device_capacity_bytes > 0:
                     lim = int(new_config.device_capacity_bytes)
                     if hasattr(mx, "set_memory_limit"):
@@ -299,12 +285,78 @@ class LLMRTEngine:
             except Exception:
                 pass
 
-            # 4. Swap active pointers
-            self.model = new_model
-            self.config = new_config
-            self.model_name = new_config.model_path
-            self.model_profile = resolved_profile
-            logger.info("Successfully switched model to: %s", new_config.model_path)
+            # 2. Attempt to instantiate replacement model
+            try:
+                if self._is_mlx_adapter_model(new_config.model_path):
+                    from llmrt.execution.mlx_adapter import MLXModelAdapter
+                    new_model = MLXModelAdapter.from_pretrained(
+                        new_config.model_path,
+                        device_capacity_bytes=new_config.device_capacity_bytes,
+                        kv_budget_bytes=new_config.kv_budget_bytes,
+                    )
+                else:
+                    new_model = CausalLM.from_pretrained(
+                        new_config.model_path,
+                        device_capacity_bytes=new_config.device_capacity_bytes,
+                        kv_budget_bytes=new_config.kv_budget_bytes,
+                        backend_mode="runtime_mlx",
+                        execution_mode=new_config.execution_mode,
+                        enable_prefetch=True,
+                        prefetch_lookahead=1,
+                        quantize_weights=new_config.quantize_weights,
+                        quant_bits=new_config.quant_bits,
+                        quant_group_size=new_config.quant_group_size,
+                        enable_attention_sink=new_config.enable_attention_sink,
+                        sink_tokens=new_config.sink_tokens,
+                        sliding_window_size=new_config.sliding_window_size,
+                    )
+                self.model = new_model
+                self.config = new_config
+                self.model_name = new_config.model_path
+                self.model_profile = resolved_profile
+                logger.info("Successfully switched model to: %s", new_config.model_path)
+            except Exception as load_err:
+                logger.error("Failed to load replacement model %s: %s. Attempting rollback...", new_config.model_path, load_err)
+                # Rollback to restore previous model
+                if old_config and old_config.model_path and Path(old_config.model_path).exists():
+                    try:
+                        if self._is_mlx_adapter_model(old_config.model_path):
+                            from llmrt.execution.mlx_adapter import MLXModelAdapter
+                            self.model = MLXModelAdapter.from_pretrained(
+                                old_config.model_path,
+                                device_capacity_bytes=old_config.device_capacity_bytes,
+                                kv_budget_bytes=old_config.kv_budget_bytes,
+                            )
+                        else:
+                            self.model = CausalLM.from_pretrained(
+                                old_config.model_path,
+                                device_capacity_bytes=old_config.device_capacity_bytes,
+                                kv_budget_bytes=old_config.kv_budget_bytes,
+                                backend_mode="runtime_mlx",
+                                execution_mode=old_config.execution_mode,
+                                enable_prefetch=True,
+                                prefetch_lookahead=1,
+                                quantize_weights=old_config.quantize_weights,
+                                quant_bits=old_config.quant_bits,
+                                quant_group_size=old_config.quant_group_size,
+                                enable_attention_sink=old_config.enable_attention_sink,
+                                sink_tokens=old_config.sink_tokens,
+                                sliding_window_size=old_config.sliding_window_size,
+                            )
+                        self.config = old_config
+                        self.model_name = old_name
+                        self.model_profile = old_profile
+                        logger.info("Successfully rolled back to previous model: %s", old_name)
+                    except Exception as rollback_err:
+                        logger.error("Rollback to %s failed: %s", old_name, rollback_err)
+                elif old_model is not None:
+                    if hasattr(old_model, "closed") and getattr(old_model, "closed"):
+                        old_model.closed = False
+                    self.model = old_model
+                    self.config = old_config
+                    self.model_name = old_name
+                    self.model_profile = old_profile
+                raise load_err
 
     def get_telemetry(self, elapsed: float = 0.0, tokens: int = 0) -> dict[str, Any]:
         """Extract current systems and scheduling telemetry."""
@@ -442,7 +494,13 @@ class LLMRTEngine:
         return max(1, len(text.split()))
 
     def _call_generate_stream(
-        self, prompt: str, max_new_tokens: int, rep_pen: float, temperature: float | None = None
+        self,
+        prompt: str,
+        max_new_tokens: int,
+        rep_pen: float,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> Generator[str, None, None]:
         """Safely invoke generate_stream with inspect check for parameter compatibility."""
         if self.model is None:
@@ -471,9 +529,11 @@ class LLMRTEngine:
             temp = temperature if temperature is not None else getattr(self.config, "temperature", 0.7)
             kwargs["temperature"] = temp
         if "top_p" in sig.parameters:
-            kwargs["top_p"] = getattr(self.config, "top_p", 0.95)
+            p_val = top_p if top_p is not None else getattr(self.config, "top_p", 1.0)
+            kwargs["top_p"] = p_val
         if "top_k" in sig.parameters:
-            kwargs["top_k"] = getattr(self.config, "top_k", 20)
+            k_val = top_k if top_k is not None else getattr(self.config, "top_k", 0)
+            kwargs["top_k"] = k_val
 
         def _safe_stream_generator():
             try:
@@ -495,6 +555,9 @@ class LLMRTEngine:
         max_new_tokens: int = 64,
         speculative: bool | None = None,
         repetition_penalty: float | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> tuple[str, dict[str, Any], int]:
         """Generate response synchronously under thread lock."""
         with self._lock:
@@ -513,7 +576,14 @@ class LLMRTEngine:
                     draft_k=self.config.speculative_k,
                 )
             else:
-                gen = self._call_generate_stream(prompt, max_new_tokens, rep_pen)
+                gen = self._call_generate_stream(
+                    prompt,
+                    max_new_tokens,
+                    rep_pen,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                )
 
             for chunk in gen:
                 if any(eos_tag in chunk for eos_tag in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>")):
@@ -532,6 +602,9 @@ class LLMRTEngine:
         max_new_tokens: int = 64,
         speculative: bool | None = None,
         repetition_penalty: float | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> Generator[str, None, dict[str, Any]]:
         """Yield generated chunks in real-time under thread lock."""
         with self._lock:
@@ -549,7 +622,14 @@ class LLMRTEngine:
                     draft_k=self.config.speculative_k,
                 )
             else:
-                gen = self._call_generate_stream(prompt, max_new_tokens, rep_pen)
+                gen = self._call_generate_stream(
+                    prompt,
+                    max_new_tokens,
+                    rep_pen,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                )
 
             for chunk in gen:
                 if not chunk:
@@ -888,16 +968,16 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             budget_gb = float(body.get("budget_gb", resolved.budget_gb))
-            if budget_gb <= 0.0 or budget_gb > 1024.0:
-                self._send_json_error(400, "budget_gb must be greater than 0 and at most 1024 GB")
+            if not math.isfinite(budget_gb) or budget_gb <= 0.0 or budget_gb > 1024.0:
+                self._send_json_error(400, "budget_gb must be a finite number greater than 0 and at most 1024 GB")
                 return
             kv_budget_mb = float(body.get("kv_budget_mb", resolved.kv_budget_mb))
-            if kv_budget_mb < 0.0 or kv_budget_mb > 1048576.0:
-                self._send_json_error(400, "kv_budget_mb must be non-negative and at most 1,048,576 MB")
+            if not math.isfinite(kv_budget_mb) or kv_budget_mb < 0.0 or kv_budget_mb > 1048576.0:
+                self._send_json_error(400, "kv_budget_mb must be a finite number, non-negative and at most 1,048,576 MB")
                 return
             rep_pen = float(body.get("repetition_penalty", resolved.repetition_penalty))
-            if rep_pen < 1.0 or rep_pen > 3.0:
-                self._send_json_error(400, "repetition_penalty must be between 1.0 and 3.0")
+            if not math.isfinite(rep_pen) or rep_pen < 1.0 or rep_pen > 3.0:
+                self._send_json_error(400, "repetition_penalty must be a finite number between 1.0 and 3.0")
                 return
             idle_ttl_minutes = int(body.get("idle_ttl_minutes", resolved.idle_ttl_minutes))
             if idle_ttl_minutes < 0 or idle_ttl_minutes > 10080:
@@ -1460,6 +1540,9 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
         rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+        temperature = float(body["temperature"]) if "temperature" in body else None
+        top_p = float(body["top_p"]) if "top_p" in body else None
+        top_k = int(body["top_k"]) if "top_k" in body else None
 
         # Opt-in reasoning: suppressed by default unless explicitly requested
         include_reasoning = False
@@ -1487,11 +1570,29 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if stream:
             self._stream_chat_response(
-                req_id, created, prompt, max_tokens, speculative_req, rep_pen, include_reasoning=include_reasoning
+                req_id,
+                created,
+                prompt,
+                max_tokens,
+                speculative_req,
+                rep_pen,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
         else:
             self._sync_chat_response(
-                req_id, created, prompt, max_tokens, speculative_req, rep_pen, include_reasoning=include_reasoning
+                req_id,
+                created,
+                prompt,
+                max_tokens,
+                speculative_req,
+                rep_pen,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
 
     def _handle_anthropic_messages(self) -> None:
@@ -1522,6 +1623,9 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_tokens") or 1024)
         rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+        temperature = float(body["temperature"]) if "temperature" in body else None
+        top_p = float(body["top_p"]) if "top_p" in body else None
+        top_k = int(body["top_k"]) if "top_k" in body else None
         tools = normalize_tools(body.get("tools"), "anthropic")
         tool_choice = body.get("tool_choice")
 
@@ -1542,11 +1646,29 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if stream:
             self._stream_anthropic_response(
-                req_id, prompt, max_tokens, rep_pen, tools, tool_choice, include_reasoning=include_reasoning
+                req_id,
+                prompt,
+                max_tokens,
+                rep_pen,
+                tools,
+                tool_choice,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
         else:
             self._sync_anthropic_response(
-                req_id, prompt, max_tokens, rep_pen, tools, tool_choice, include_reasoning=include_reasoning
+                req_id,
+                prompt,
+                max_tokens,
+                rep_pen,
+                tools,
+                tool_choice,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
 
     def _parse_responses_api_messages(
@@ -1600,6 +1722,9 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_output_tokens") or body.get("max_tokens") or 1024)
         rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+        temperature = float(body["temperature"]) if "temperature" in body else None
+        top_p = float(body["top_p"]) if "top_p" in body else None
+        top_k = int(body["top_k"]) if "top_k" in body else None
         tools = normalize_tools(body.get("tools"), "responses")
         tool_choice = body.get("tool_choice")
 
@@ -1620,11 +1745,33 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if stream:
             self._stream_codex_response(
-                req_id, item_id, created, prompt, max_tokens, rep_pen, tools, tool_choice, include_reasoning=include_reasoning
+                req_id,
+                item_id,
+                created,
+                prompt,
+                max_tokens,
+                rep_pen,
+                tools,
+                tool_choice,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
         else:
             self._sync_codex_response(
-                req_id, item_id, created, prompt, max_tokens, rep_pen, tools, tool_choice, include_reasoning=include_reasoning
+                req_id,
+                item_id,
+                created,
+                prompt,
+                max_tokens,
+                rep_pen,
+                tools,
+                tool_choice,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
 
     def _handle_completions(self) -> None:
@@ -1649,6 +1796,10 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         stream = bool(body.get("stream", False))
         max_tokens = int(body.get("max_tokens") or 64)
+        rep_pen = float(body.get("repetition_penalty") or self.engine.config.repetition_penalty)
+        temperature = float(body["temperature"]) if "temperature" in body else None
+        top_p = float(body["top_p"]) if "top_p" in body else None
+        top_k = int(body["top_k"]) if "top_k" in body else None
         speculative_req = body.get("speculative", None)
         include_reasoning = bool(body.get("include_reasoning", False) or body.get("show_reasoning", False))
 
@@ -1656,9 +1807,31 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         created = int(time.time())
 
         if stream:
-            self._stream_completion_response(req_id, created, prompt, max_tokens, speculative_req, include_reasoning=include_reasoning)
+            self._stream_completion_response(
+                req_id,
+                created,
+                prompt,
+                max_tokens,
+                speculative_req,
+                repetition_penalty=rep_pen,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+            )
         else:
-            self._sync_completion_response(req_id, created, prompt, max_tokens, speculative_req, include_reasoning=include_reasoning)
+            self._sync_completion_response(
+                req_id,
+                created,
+                prompt,
+                max_tokens,
+                speculative_req,
+                repetition_penalty=rep_pen,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+            )
 
     # -------------------------------------------------------------------------
     # Execution & Streaming Helpers
@@ -1673,11 +1846,20 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         speculative: bool | None,
         repetition_penalty: float | None = None,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Execute chat completion and send complete JSON response."""
         from llmrt.server.reasoning import extract_reasoning
         full_text, telem, token_count = self.engine.generate_sync(
-            prompt, max_new_tokens=max_tokens, speculative=speculative, repetition_penalty=repetition_penalty
+            prompt,
+            max_new_tokens=max_tokens,
+            speculative=speculative,
+            repetition_penalty=repetition_penalty,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
         )
         prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
         clean_text, thoughts = extract_reasoning(full_text, prompt_has_open_think=prompt_has_open)
@@ -1719,12 +1901,20 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Execute Anthropic completion and send JSON response."""
         from llmrt.server.reasoning import extract_reasoning
         from llmrt.server.tool_calls import parse_tool_output
         full_text, telem, token_count = self.engine.generate_sync(
-            prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+            prompt,
+            max_new_tokens=max_tokens,
+            repetition_penalty=repetition_penalty,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
         )
         prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
         clean_text, thoughts = extract_reasoning(full_text, prompt_has_open_think=prompt_has_open)
@@ -1766,6 +1956,9 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Stream Anthropic tokens for Claude Code."""
         from llmrt.server.reasoning import ReasoningStreamFilter, extract_reasoning
@@ -1776,7 +1969,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         # the model emitted a structured tool request. Plain chat remains token streamed.
         if tools:
             generated, _, token_count = self.engine.generate_sync(
-                prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+                prompt,
+                max_new_tokens=max_tokens,
+                repetition_penalty=repetition_penalty,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
             clean_gen, thoughts = extract_reasoning(generated, prompt_has_open_think=prompt_has_open)
             text, calls = parse_tool_output(clean_gen, tools, tool_choice)
@@ -1861,7 +2059,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             token_count = 0
 
             gen = self.engine.generate_streaming_chunks(
-                prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+                prompt,
+                max_new_tokens=max_tokens,
+                repetition_penalty=repetition_penalty,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
             for item in stream_filter.filter_chunks(gen):
                 token_count += 1
@@ -1925,13 +2128,21 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Execute Codex /v1/responses request and send JSON response."""
         from llmrt.server.reasoning import extract_reasoning
         from llmrt.server.tool_calls import parse_tool_output
         prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
         full_text, telem, token_count = self.engine.generate_sync(
-            prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+            prompt,
+            max_new_tokens=max_tokens,
+            repetition_penalty=repetition_penalty,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
         )
         clean_text, thoughts = extract_reasoning(full_text, prompt_has_open_think=prompt_has_open)
         text, calls = parse_tool_output(clean_text, tools or [], tool_choice)
@@ -1974,11 +2185,25 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Stream Codex /v1/responses Server-Sent Events."""
         if tools:
             self._stream_codex_tool_response(
-                req_id, item_id, created, prompt, max_tokens, repetition_penalty, tools, tool_choice, include_reasoning=include_reasoning
+                req_id,
+                item_id,
+                created,
+                prompt,
+                max_tokens,
+                repetition_penalty,
+                tools,
+                tool_choice,
+                include_reasoning=include_reasoning,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
             return
 
@@ -2042,7 +2267,12 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             # 4. Stream token deltas with reasoning filtered out
             chunks: list[str] = []
             raw_gen = self.engine.generate_streaming_chunks(
-                prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+                prompt,
+                max_new_tokens=max_tokens,
+                repetition_penalty=repetition_penalty,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
             for item in stream_filter.filter_chunks(raw_gen):
                 if item.text:
@@ -2122,13 +2352,21 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         tools: list[dict[str, Any]],
         tool_choice: Any,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Buffer a tool-enabled response, then emit text or function-call SSE items."""
         from llmrt.server.reasoning import extract_reasoning
         from llmrt.server.tool_calls import parse_tool_output
         prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
         generated, _, token_count = self.engine.generate_sync(
-            prompt, max_new_tokens=max_tokens, repetition_penalty=repetition_penalty
+            prompt,
+            max_new_tokens=max_tokens,
+            repetition_penalty=repetition_penalty,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
         )
         clean_gen, thoughts = extract_reasoning(generated, prompt_has_open_think=prompt_has_open)
         text, calls = parse_tool_output(clean_gen, tools, tool_choice)
@@ -2192,6 +2430,9 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         speculative: bool | None,
         repetition_penalty: float | None = None,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Stream chat completion tokens in real-time as SSE chunks."""
         from llmrt.server.reasoning import ReasoningStreamFilter
@@ -2228,7 +2469,13 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             gen = self.engine.generate_streaming_chunks(
-                prompt, max_new_tokens=max_tokens, speculative=speculative, repetition_penalty=repetition_penalty
+                prompt,
+                max_new_tokens=max_tokens,
+                speculative=speculative,
+                repetition_penalty=repetition_penalty,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
             for item in stream_filter.filter_chunks(gen):
                 delta_payload: dict[str, Any] = {}
@@ -2278,12 +2525,22 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         prompt: str,
         max_tokens: int,
         speculative: bool | None,
+        repetition_penalty: float | None = None,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Execute text completion and send complete JSON response."""
         from llmrt.server.reasoning import extract_reasoning
         full_text, telem, token_count = self.engine.generate_sync(
-            prompt, max_new_tokens=max_tokens, speculative=speculative
+            prompt,
+            max_new_tokens=max_tokens,
+            speculative=speculative,
+            repetition_penalty=repetition_penalty,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
         )
         if not include_reasoning:
             prompt_has_open = prompt.rstrip().endswith("<think>") or prompt.rstrip().endswith("<thought>")
@@ -2318,7 +2575,11 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         prompt: str,
         max_tokens: int,
         speculative: bool | None,
+        repetition_penalty: float | None = None,
         include_reasoning: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> None:
         """Stream text completion tokens in real-time as SSE chunks."""
         from llmrt.server.reasoning import ReasoningStreamFilter
@@ -2335,7 +2596,13 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             gen = self.engine.generate_streaming_chunks(
-                prompt, max_new_tokens=max_tokens, speculative=speculative
+                prompt,
+                max_new_tokens=max_tokens,
+                speculative=speculative,
+                repetition_penalty=repetition_penalty,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
             )
             for item in stream_filter.filter_chunks(gen):
                 chunk_text = item.text or (item.reasoning if include_reasoning else "")
@@ -2436,13 +2703,25 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         temp = body.get("temperature")
         if temp is not None:
-            if not isinstance(temp, (int, float)) or isinstance(temp, bool) or temp < 0.0 or temp > 2.0:
-                return "temperature must be a number between 0.0 and 2.0"
+            if (
+                not isinstance(temp, (int, float))
+                or isinstance(temp, bool)
+                or not math.isfinite(temp)
+                or temp < 0.0
+                or temp > 2.0
+            ):
+                return "temperature must be a finite number between 0.0 and 2.0"
 
         top_p = body.get("top_p")
         if top_p is not None:
-            if not isinstance(top_p, (int, float)) or isinstance(top_p, bool) or top_p < 0.0 or top_p > 1.0:
-                return "top_p must be a number between 0.0 and 1.0"
+            if (
+                not isinstance(top_p, (int, float))
+                or isinstance(top_p, bool)
+                or not math.isfinite(top_p)
+                or top_p < 0.0
+                or top_p > 1.0
+            ):
+                return "top_p must be a finite number between 0.0 and 1.0"
 
         top_k = body.get("top_k")
         if top_k is not None:
@@ -2451,8 +2730,14 @@ class OpenAIHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         rep_pen = body.get("repetition_penalty")
         if rep_pen is not None:
-            if not isinstance(rep_pen, (int, float)) or isinstance(rep_pen, bool) or rep_pen < 1.0 or rep_pen > 3.0:
-                return "repetition_penalty must be a number between 1.0 and 3.0"
+            if (
+                not isinstance(rep_pen, (int, float))
+                or isinstance(rep_pen, bool)
+                or not math.isfinite(rep_pen)
+                or rep_pen < 1.0
+                or rep_pen > 3.0
+            ):
+                return "repetition_penalty must be a finite number between 1.0 and 3.0"
 
         return None
 

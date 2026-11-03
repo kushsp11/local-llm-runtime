@@ -156,23 +156,55 @@ class MLXModelAdapter:
 
         prompt_len = self.count_tokens(prompt_text)
         gen_count = 0
+
+        max_allowed_kv_tokens = None
+        if self.kv_budget_bytes and self._bytes_per_kv_token > 0:
+            max_allowed_kv_tokens = max(1, self.kv_budget_bytes // self._bytes_per_kv_token)
+
+        # 1. Enforce KV budget on incoming prompt
+        if max_allowed_kv_tokens is not None and prompt_len >= max_allowed_kv_tokens:
+            target_prompt_len = max(1, max_allowed_kv_tokens - 1)
+            logger.warning(
+                "Prompt length (%d tokens) exceeds or exhausts hybrid KV budget (%d tokens). Truncating prompt to %d tokens.",
+                prompt_len,
+                max_allowed_kv_tokens,
+                target_prompt_len,
+            )
+            if hasattr(self.tokenizer, "encode") and hasattr(self.tokenizer, "decode"):
+                try:
+                    p_ids = self.tokenizer.encode(prompt_text)
+                    p_ids = p_ids[-target_prompt_len:]
+                    prompt_text = self.tokenizer.decode(p_ids)
+                    prompt_len = len(p_ids)
+                except Exception:
+                    words = prompt_text.split()
+                    prompt_text = " ".join(words[-target_prompt_len:])
+                    prompt_len = target_prompt_len
+            else:
+                words = prompt_text.split()
+                prompt_text = " ".join(words[-target_prompt_len:])
+                prompt_len = target_prompt_len
+
         self.last_kv_tokens = prompt_len
         if self._bytes_per_kv_token > 0:
             self.last_kv_bytes = self.last_kv_tokens * self._bytes_per_kv_token
+
+        effective_max_tokens = max_new_tokens
+        if max_allowed_kv_tokens is not None:
+            remaining_tokens = max_allowed_kv_tokens - prompt_len
+            if remaining_tokens <= 0:
+                return
+            effective_max_tokens = min(max_new_tokens, remaining_tokens)
 
         try:
             stream_gen = mlx_lm.stream_generate(
                 model=self.model,
                 tokenizer=self.tokenizer,
                 prompt=prompt_text,
-                max_tokens=max_new_tokens,
+                max_tokens=effective_max_tokens,
                 sampler=sampler,
                 logits_processors=logits_processors,
             )
-
-            max_allowed_kv_tokens = None
-            if self.kv_budget_bytes and self._bytes_per_kv_token > 0:
-                max_allowed_kv_tokens = max(1, self.kv_budget_bytes // self._bytes_per_kv_token)
 
             for res in stream_gen:
                 self.total_generated_tokens += 1
@@ -181,6 +213,12 @@ class MLXModelAdapter:
                 if self._bytes_per_kv_token > 0:
                     self.last_kv_bytes = self.last_kv_tokens * self._bytes_per_kv_token
 
+                text = res.text
+                if getattr(res, "finish_reason", None) == "length" and text.endswith("\ufffd"):
+                    text = text.rstrip("\ufffd")
+                if text:
+                    yield text
+
                 if max_allowed_kv_tokens and self.last_kv_tokens >= max_allowed_kv_tokens:
                     logger.warning(
                         "Hybrid model reached KV cache budget (%d bytes / %d tokens), terminating generation",
@@ -188,12 +226,6 @@ class MLXModelAdapter:
                         max_allowed_kv_tokens,
                     )
                     break
-
-                text = res.text
-                if getattr(res, "finish_reason", None) == "length" and text.endswith("\ufffd"):
-                    text = text.rstrip("\ufffd")
-                if text:
-                    yield text
         finally:
             try:
                 if hasattr(mx, "synchronize"):

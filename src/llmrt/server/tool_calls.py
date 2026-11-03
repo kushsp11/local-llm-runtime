@@ -15,50 +15,131 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "") -> tuple[bool, str | None]:
+    """Recursively validate arbitrary JSON data against a JSON Schema.
+
+    Supports:
+    - types: object, array, string, integer, number, boolean, null
+    - objects: properties, required, additionalProperties (bool or schema)
+    - arrays: items (schema), minItems, maxItems
+    - strings: minLength, maxLength, pattern, enum
+    - numbers: minimum, maximum, exclusiveMinimum, exclusiveMaximum
+    - enums and nested structures
+    """
+    if not isinstance(schema, dict) or not schema:
+        return True, None
+
+    # 1. Type validation
+    expected_type = schema.get("type")
+    if expected_type:
+        types = [expected_type] if isinstance(expected_type, str) else list(expected_type)
+        type_matched = False
+        for t in types:
+            if t == "object" and isinstance(data, dict):
+                type_matched = True
+            elif t == "array" and isinstance(data, list):
+                type_matched = True
+            elif t == "string" and isinstance(data, str):
+                type_matched = True
+            elif t == "integer" and isinstance(data, int) and not isinstance(data, bool):
+                type_matched = True
+            elif t == "number" and isinstance(data, (int, float)) and not isinstance(data, bool):
+                type_matched = True
+            elif t == "boolean" and isinstance(data, bool):
+                type_matched = True
+            elif t == "null" and data is None:
+                type_matched = True
+        if not type_matched:
+            name = path or "root"
+            return False, f"Value at {name} expected type '{expected_type}', got {type(data).__name__}"
+
+    # 2. Enum check
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if data not in schema["enum"]:
+            name = path or "root"
+            return False, f"Value at {name} ({data!r}) is not in allowed enum {schema['enum']}"
+
+    # 3. String constraints
+    if isinstance(data, str):
+        if "minLength" in schema and len(data) < schema["minLength"]:
+            name = path or "root"
+            return False, f"String at {name} shorter than minLength ({len(data)} < {schema['minLength']})"
+        if "maxLength" in schema and len(data) > schema["maxLength"]:
+            name = path or "root"
+            return False, f"String at {name} longer than maxLength ({len(data)} > {schema['maxLength']})"
+        if "pattern" in schema:
+            try:
+                if not re.search(schema["pattern"], data):
+                    name = path or "root"
+                    return False, f"String at {name} does not match pattern {schema['pattern']!r}"
+            except re.error:
+                pass
+
+    # 4. Number constraints
+    if isinstance(data, (int, float)) and not isinstance(data, bool):
+        if "minimum" in schema and data < schema["minimum"]:
+            name = path or "root"
+            return False, f"Number at {name} less than minimum ({data} < {schema['minimum']})"
+        if "maximum" in schema and data > schema["maximum"]:
+            name = path or "root"
+            return False, f"Number at {name} greater than maximum ({data} > {schema['maximum']})"
+        if "exclusiveMinimum" in schema and data <= schema["exclusiveMinimum"]:
+            name = path or "root"
+            return False, f"Number at {name} less than or equal to exclusiveMinimum ({data} <= {schema['exclusiveMinimum']})"
+        if "exclusiveMaximum" in schema and data >= schema["exclusiveMaximum"]:
+            name = path or "root"
+            return False, f"Number at {name} greater than or equal to exclusiveMaximum ({data} >= {schema['exclusiveMaximum']})"
+
+    # 5. Object constraints (recursive)
+    if isinstance(data, dict):
+        for req in schema.get("required", []):
+            if req not in data:
+                field_path = f"{path}.{req}" if path else req
+                return False, f"Missing required property: '{field_path}'"
+
+        properties = schema.get("properties", {})
+        additional = schema.get("additionalProperties", True)
+
+        for key, val in data.items():
+            field_path = f"{path}.{key}" if path else key
+            if key in properties:
+                prop_schema = properties[key]
+                if isinstance(prop_schema, dict):
+                    valid, err = validate_json_schema(val, prop_schema, path=field_path)
+                    if not valid:
+                        return False, err
+            else:
+                if additional is False:
+                    return False, f"Additional property '{field_path}' is not allowed"
+                elif isinstance(additional, dict):
+                    valid, err = validate_json_schema(val, additional, path=field_path)
+                    if not valid:
+                        return False, err
+
+    # 6. Array constraints (recursive)
+    if isinstance(data, list):
+        if "minItems" in schema and len(data) < schema["minItems"]:
+            name = path or "root"
+            return False, f"Array at {name} has fewer items than minItems ({len(data)} < {schema['minItems']})"
+        if "maxItems" in schema and len(data) > schema["maxItems"]:
+            name = path or "root"
+            return False, f"Array at {name} has more items than maxItems ({len(data)} > {schema['maxItems']})"
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for idx, item in enumerate(data):
+                item_path = f"{path}[{idx}]"
+                valid, err = validate_json_schema(item, items_schema, path=item_path)
+                if not valid:
+                    return False, err
+
+    return True, None
+
+
 def validate_tool_arguments(args: Any, schema: dict[str, Any]) -> tuple[bool, str | None]:
     """Validate parsed tool arguments against a JSON schema."""
     if not isinstance(args, dict):
         return False, "Tool arguments must be a JSON object (dictionary)"
-
-    if not isinstance(schema, dict) or not schema:
-        return True, None
-
-    # 1. Required fields
-    required = schema.get("required", [])
-    if isinstance(required, list):
-        for req in required:
-            if req not in args:
-                return False, f"Missing required property: '{req}'"
-
-    # 2. Property types & enum constraints
-    props = schema.get("properties", {})
-    if isinstance(props, dict):
-        for key, val in args.items():
-            if key not in props:
-                continue
-            prop_def = props[key]
-            if not isinstance(prop_def, dict):
-                continue
-
-            expected_type = prop_def.get("type")
-            if expected_type == "string" and not isinstance(val, str):
-                return False, f"Property '{key}' expected string, got {type(val).__name__}"
-            elif expected_type == "integer" and (not isinstance(val, int) or isinstance(val, bool)):
-                return False, f"Property '{key}' expected integer, got {type(val).__name__}"
-            elif expected_type == "number" and (not isinstance(val, (int, float)) or isinstance(val, bool)):
-                return False, f"Property '{key}' expected number, got {type(val).__name__}"
-            elif expected_type == "boolean" and not isinstance(val, bool):
-                return False, f"Property '{key}' expected boolean, got {type(val).__name__}"
-            elif expected_type == "array" and not isinstance(val, list):
-                return False, f"Property '{key}' expected array, got {type(val).__name__}"
-            elif expected_type == "object" and not isinstance(val, dict):
-                return False, f"Property '{key}' expected object, got {type(val).__name__}"
-
-            if "enum" in prop_def and isinstance(prop_def["enum"], list):
-                if val not in prop_def["enum"]:
-                    return False, f"Property '{key}' value {val!r} not in allowed enum {prop_def['enum']}"
-
-    return True, None
+    return validate_json_schema(args, schema)
 
 
 def normalize_tools(tools: Any, api: str) -> list[dict[str, Any]]:
