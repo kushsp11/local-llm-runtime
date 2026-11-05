@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>llmrt — Local LLM Runtime</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+  <!-- Top Navigation Header -->
+  <header>
+    <div class="brand">
+      <div class="brand-logo">λ</div>
+      <span>local-llm-runtime</span>
+      <div id="status-badge" class="status-badge unloaded">
+        <div class="status-dot"></div>
+        <span id="active-model-badge">Checking status...</span>
+      </div>
+    </div>
+
+    <div class="top-nav-tabs">
+      <button id="nav-btn-chat" class="nav-tab active" onclick="switchMainView('chat')">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+        <span>Chat &amp; Playground</span>
+      </button>
+      <button id="nav-btn-benchmark" class="nav-tab" onclick="switchMainView('benchmark')">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path></svg>
+        <span>⚡ Benchmarks</span>
+      </button>
+      <button id="nav-btn-downloads" class="nav-tab" onclick="switchMainView('downloads')">
+        <span>🤗</span>
+        <span>Model Downloads</span>
+      </button>
+    </div>
+
+    <div class="header-actions">
+      <div id="status-model-badge" style="display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 6px; font-size: 0.72rem; background: rgba(148, 163, 184, 0.1); border: 1px solid rgba(148, 163, 184, 0.2);">
+        <span id="model-dot" style="width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; display: inline-block;"></span>
+        <span id="model-status-label" style="font-weight: 600;">Idle / No Model Loaded</span>
+      </div>
+      <div id="live-telem-pill" style="display: flex; gap: 8px; align-items: center; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 6px; padding: 4px 10px; font-size: 0.72rem; color: #94a3b8;">
+        <span id="telem-ram">⚡ Device: 0.0 / 2.0 GB</span>
+        <span style="opacity: 0.3;">|</span>
+        <span id="telem-kv">📦 KV: 0 MB</span>
+        <span style="opacity: 0.3;">|</span>
+        <span id="telem-sys">🖥️ Mac: __MAX_RAM_INT__ GB</span>
+      </div>
+      <button class="btn-secondary" onclick="openIntegrationModal()">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+        Connect Claude Code / Codex / Apps
+      </button>
+      <button class="btn-secondary" onclick="resetChat()">Clear Chat</button>
+    </div>
+  </header>
+
+  <!-- App Layout -->
+  <div class="app-body">
+
+    <!-- Configuration Drawer -->
+    <aside>
+      <div class="sidebar-scrollable">
+        <!-- Section 1: Choose Model -->
+        <div>
+          <div class="sidebar-section-title">
+            <span>1. Choose Local Model</span>
+            <div style="display: flex; gap: 8px; align-items: center;">
+              <span style="font-size: 0.72rem; cursor: pointer; color: var(--accent); text-transform: none; font-weight: 500;" onclick="loadDiscoveredModels()">↻ Rescan</span>
+              <span style="font-size: 0.72rem; cursor: pointer; color: #a78bfa; text-transform: none; font-weight: 600;" onclick="switchMainView('downloads')">🤗 Download</span>
+            </div>
+          </div>
+          <div id="models-list">
+            <div style="font-size: 0.8rem; color: var(--text-muted);">Scanning local storage...</div>
+          </div>
+          <button type="button" class="btn" style="margin-top: 8px; width: 100%; background: rgba(167, 139, 250, 0.12); border: 1px dashed rgba(167, 139, 250, 0.35); color: #c4b5fd; font-size: 0.76rem; padding: 7px 10px; display: flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; border-radius: 6px;" onclick="switchMainView('downloads')">
+            <span>🤗 Download from Hugging Face</span>
+          </button>
+        </div>
+
+        <!-- Section 2: Memory & Settings Profiles -->
+        <div style="display: flex; flex-direction: column; gap: 10px;">
+          <div class="sidebar-section-title">2. Memory & Speed Settings</div>
+
+          <!-- Named Profiles Management -->
+          <div class="control-group" style="background: rgba(99, 102, 241, 0.08); padding: 10px; border-radius: 8px; border: 1px solid rgba(99, 102, 241, 0.2);">
+            <div class="control-label">
+              <span style="font-weight: 600; color: #a5b4fc;">📁 Settings Profile</span>
+              <span id="active-profile-badge" style="font-size: 0.68rem; padding: 2px 6px; background: rgba(99, 102, 241, 0.3); border-radius: 4px; color: #e0e7ff;">default</span>
+            </div>
+            <div style="display: flex; gap: 6px; margin-top: 6px;">
+              <select id="profile-select" onchange="switchProfile(this.value)" style="flex: 1; padding: 5px 8px; font-size: 0.76rem; background: rgba(0,0,0,0.35); border: 1px solid var(--card-border); color: #fff; border-radius: 6px;">
+                <option value="default">Balanced (Default)</option>
+                <option value="low_memory">Low Memory (1.0 GB Strict)</option>
+                <option value="performance">High Performance (8.0 GB)</option>
+              </select>
+              <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 8px;" onclick="promptNewProfile()" title="Create New Profile">➕</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 8px;" onclick="saveCurrentProfile()" title="Save Current Profile">💾</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 8px;" onclick="deleteCurrentProfile()" title="Delete Profile">🗑️</button>
+            </div>
+            <div id="profile-desc" style="font-size: 0.68rem; color: var(--text-muted); margin-top: 4px;">Standard balanced settings for streaming</div>
+          </div>
+
+          <!-- Runtime Device Memory Limit -->
+          <div class="control-group">
+            <div class="control-label" title="RAM Limit (Unified Memory)">
+              <span>Runtime Device Memory Limit</span>
+              <span class="control-val" id="budget-gb-val">2.00 GB</span>
+            </div>
+            <div class="control-help">
+              Runtime accelerator device-memory limit (RAM Limit (Unified Memory) ceiling). Model weights and staging buffers are strictly bounded by this limit via dynamic demand streaming and eviction (NOT disk storage or total system RAM).
+            </div>
+            <input type="range" id="budget-gb" min="0.5" max="__MAX_RAM_GB__" step="0.5" value="2.00" oninput="updateBudgetVal(this.value)">
+            <div style="display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap;">
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(1.0)">1 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(2.0)">2 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(4.0)">4 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(8.0)">8 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(16.0)">16 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setBudget(__MAX_RAM_GB__)">Max (__MAX_RAM_INT__ GB)</button>
+            </div>
+          </div>
+
+          <!-- Chat History Memory / KV Budget -->
+          <div class="control-group">
+            <div class="control-label" title="Chat History Memory">
+              <span>Chat History Memory (KV Budget)</span>
+              <span class="control-val" id="kv-budget-val">256 MB</span>
+            </div>
+            <div class="control-help">
+              Separate KV-cache budget for conversation history and attention key-value states. This is accounted separately from streamed model weights; both use the Mac's unified memory.
+            </div>
+            <input type="range" id="kv-budget-mb" min="16.0" max="4096.0" step="16.0" value="256.0" oninput="updateKvVal(this.value)">
+            <div style="display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap;">
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(64)">64 MB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(128)">128 MB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(256)">256 MB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(512)">512 MB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(1024)">1 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(2048)">2 GB</button>
+            </div>
+          </div>
+
+          <!-- Execution Mode / Performance Profile -->
+          <div class="control-group">
+            <div class="control-label" title="Performance Profile">
+              <span>Performance Profile (Execution Mode)</span>
+            </div>
+            <div class="control-help">Weight loading and staging strategy for Apple Silicon GPU:</div>
+            <select id="execution-mode">
+              <option value="adaptive" selected>Adaptive (Fast & Balanced — Recommended)</option>
+              <option value="pipelined">Pipelined (Double-Buffered GPU Streaming)</option>
+              <option value="segmented">Segmented (Strict Low-RAM Budget)</option>
+            </select>
+          </div>
+
+          <!-- Weight Quantization -->
+          <div class="control-group" style="background: rgba(255,255,255,0.02); padding: 8px; border-radius: 6px; border: 1px solid var(--card-border);">
+            <div class="control-label">
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                <input type="checkbox" id="quantize-toggle" onchange="toggleQuantControls(this.checked)" style="accent-color: var(--accent);">
+                <span>⚡ Weight Quantization</span>
+              </label>
+            </div>
+            <div class="control-help">Group-wise in-memory quantization reduces memory bandwidth and device footprint.</div>
+            <div id="quant-controls-box" style="display: none; margin-top: 8px; gap: 8px; flex-direction: column;">
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <span style="font-size: 0.72rem; color: var(--text-muted);">Precision:</span>
+                <select id="quant-bits-select" style="font-size: 0.72rem; padding: 2px 6px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); color: #fff; border-radius: 4px;">
+                  <option value="4" selected>INT4 (Fastest, Minimal Footprint)</option>
+                  <option value="8">INT8 (Higher Precision)</option>
+                </select>
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <span style="font-size: 0.72rem; color: var(--text-muted);">Group Size:</span>
+                <select id="quant-group-select" style="font-size: 0.72rem; padding: 2px 6px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); color: #fff; border-radius: 4px;">
+                  <option value="32">32</option>
+                  <option value="64" selected>64 (Recommended)</option>
+                  <option value="128">128</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- Speculative Decoding -->
+          <div class="control-group" style="background: rgba(255,255,255,0.02); padding: 8px; border-radius: 6px; border: 1px solid var(--card-border);">
+            <div class="control-label">
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+                <input type="checkbox" id="speculative-toggle" onchange="toggleSpecControls(this.checked)" style="accent-color: var(--primary);">
+                <span>🚀 Speculative Decoding (Prompt-Lookup)</span>
+              </label>
+            </div>
+            <div class="control-help">Accelerates token generation by drafting $K$ candidate tokens via prompt n-grams.</div>
+            <div id="spec-controls-box" style="display: none; margin-top: 8px; justify-content: space-between; align-items: center;">
+              <span style="font-size: 0.72rem; color: var(--text-muted);">Draft Tokens (K):</span>
+              <select id="spec-k-select" style="font-size: 0.72rem; padding: 2px 6px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); color: #fff; border-radius: 4px;">
+                <option value="2">K = 2</option>
+                <option value="4" selected>K = 4 (Recommended)</option>
+                <option value="8">K = 8</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Word Variety (Anti-Repetition) -->
+          <div class="control-group">
+            <div class="control-label" title="Word Variety (Anti-Repetition)">
+              <span>Word Variety (Anti-Repetition)</span>
+              <span class="control-val" id="rep-penalty-val">1.15</span>
+            </div>
+            <div class="control-help">Prevents the model from repeating words or phrases (1.15 recommended).</div>
+            <input type="range" id="rep-penalty" min="1.0" max="1.4" step="0.05" value="1.15" oninput="updateRepVal(this.value)">
+          </div>
+
+          <!-- Model Lifecycle & Pinning -->
+          <div class="control-group">
+            <div class="control-label">
+              <span>Memory Persistence &amp; Pinning</span>
+            </div>
+            <div class="control-help">Prevent automatic model unload after inactivity. Individual weights may still be streamed and evicted to stay within the device memory limit.</div>
+            <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;">
+              <label style="display: flex; align-items: center; gap: 8px; font-size: 0.78rem; color: var(--text-color); cursor: pointer;">
+                <input type="checkbox" id="pin-model-toggle" style="accent-color: var(--accent);">
+                <span>📌 Keep Model Loaded While Idle</span>
+              </label>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                <span style="font-size: 0.72rem; color: var(--text-muted);">Auto-Unload if Idle:</span>
+                <select id="idle-ttl-select" style="font-size: 0.72rem; padding: 3px 6px; background: rgba(0,0,0,0.25); color: var(--text-color); border: 1px solid var(--card-border); border-radius: 4px;">
+                  <option value="0" selected>Disabled (Keep loaded)</option>
+                  <option value="5">5 Minutes</option>
+                  <option value="15">15 Minutes</option>
+                  <option value="30">30 Minutes</option>
+                  <option value="60">1 Hour</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- Save per-model checkbox -->
+          <div style="display: flex; align-items: center; gap: 6px; margin-top: 2px;">
+            <label style="display: flex; align-items: center; gap: 6px; font-size: 0.72rem; color: #a5b4fc; cursor: pointer;">
+              <input type="checkbox" id="save-model-settings-toggle" checked style="accent-color: var(--accent);">
+              <span>Persist these settings for this model across restarts</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pinned Action Bar at Bottom of Sidebar -->
+      <div class="sidebar-actions-panel">
+        <button id="load-btn" class="btn-load" onclick="loadModel()">
+          ⚡ Load Model
+        </button>
+        <button id="unload-btn" class="btn-unload" onclick="unloadModel()" disabled>
+          ⏹ Unload Model (Free RAM)
+        </button>
+        <div id="memory-status-text" class="memory-status-text">
+          ⚪ Idle — 0 MB RAM in use
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <main>
+      <!-- View 1: Interactive Chat Playground -->
+      <div id="main-view-chat" class="main-view-panel">
+        <div class="chat-messages" id="chat-messages">
+          <div class="message assistant">
+            <div class="bubble">
+              <strong>Welcome to local-llm-runtime.</strong><br><br>
+              To keep your Mac fast and save memory, no models run in the background automatically.<br><br>
+              <strong>To begin:</strong><br>
+              1. Select a model from the list on the left (or download one from the <strong>🤗 Model Downloads</strong> tab).<br>
+              2. Adjust your <strong>RAM Limit</strong> if needed (up to your full Mac memory).<br>
+              3. Click <strong style="color: #34d399;">⚡ Load Model</strong> to load it into memory and chat!
+            </div>
+          </div>
+        </div>
+
+        <!-- Input Bar -->
+        <div class="chat-input-bar">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-color); cursor: pointer; user-select: none;">
+                <input type="checkbox" id="chat-thinking-toggle" style="accent-color: #8b5cf6;">
+                <span>🧠 Show Model Reasoning (Opt-in)</span>
+              </label>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span style="font-size: 0.72rem; color: var(--text-muted);">Max Tokens:</span>
+              <select id="chat-max-tokens" style="font-size: 0.72rem; padding: 2px 6px; background: rgba(0,0,0,0.3); color: var(--text-color); border: 1px solid var(--card-border); border-radius: 4px;">
+                <option value="256">256 (Fast)</option>
+                <option value="512">512</option>
+                <option value="1024" selected>1024 (Recommended)</option>
+                <option value="2048">2048 (Deep Reasoning)</option>
+                <option value="4096">4096 (Maximum)</option>
+              </select>
+            </div>
+          </div>
+          <div class="input-box-wrapper">
+            <textarea
+              id="chat-input"
+              rows="1"
+              placeholder="Type your message or prompt... (Shift+Enter for new line)"
+              onkeydown="handleKeyDown(event)"
+              oninput="autoResize(this)"
+            ></textarea>
+            <button id="send-btn" class="btn-primary" onclick="sendMessage()">Send</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- View 2: Dedicated Benchmark Hub (Inspired by oMLX) -->
+      <div id="main-view-benchmark" class="main-view-panel" style="display: none; padding: 24px 32px; overflow-y: auto;">
+        <div style="max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; width: 100%;">
+          <!-- Header -->
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px;">
+            <div>
+              <h2 style="font-size: 1.35rem; font-weight: 700; color: #f8fafc; margin-bottom: 4px; display: flex; align-items: center; gap: 10px;">
+                <span>⚡</span> Apple Silicon Inference Benchmark
+              </h2>
+              <p style="font-size: 0.85rem; color: var(--text-muted);">
+                Benchmark Time-To-First-Token (TTFT), prompt prefill throughput, decode generation speed, and peak memory footprint.
+              </p>
+            </div>
+            <div id="bench-active-model-tag" style="padding: 6px 12px; background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 6px; font-size: 0.78rem; color: #6ee7b7; font-weight: 600;">
+              Active Model: None
+            </div>
+          </div>
+
+          <!-- KPI Cards Grid -->
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px;">
+            <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--card-border); border-radius: 10px; padding: 16px;">
+              <div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 6px;">🏎️ Time To First Token (TTFT)</div>
+              <div id="bench-stat-ttft" style="font-size: 1.6rem; font-weight: 800; color: #38bdf8;">-- <span style="font-size: 0.9rem; font-weight: 500;">ms</span></div>
+              <div id="bench-stat-ttft-desc" style="font-size: 0.7rem; color: #64748b; margin-top: 4px;">Prompt ingestion &amp; graph dispatch</div>
+            </div>
+
+            <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--card-border); border-radius: 10px; padding: 16px;">
+              <div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 6px;">🚀 Prefill Throughput</div>
+              <div id="bench-stat-prefill" style="font-size: 1.6rem; font-weight: 800; color: #a78bfa;">-- <span style="font-size: 0.9rem; font-weight: 500;">tok/s</span></div>
+              <div id="bench-stat-prefill-desc" style="font-size: 0.7rem; color: #64748b; margin-top: 4px;">Context reading speed</div>
+            </div>
+
+            <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--card-border); border-radius: 10px; padding: 16px;">
+              <div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 6px;">⚡ Generation Speed</div>
+              <div id="bench-stat-decode" style="font-size: 1.6rem; font-weight: 800; color: #34d399;">-- <span style="font-size: 0.9rem; font-weight: 500;">tok/s</span></div>
+              <div id="bench-stat-decode-desc" style="font-size: 0.7rem; color: #64748b; margin-top: 4px;">Continuous token output rate</div>
+            </div>
+
+            <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--card-border); border-radius: 10px; padding: 16px;">
+              <div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 6px;">🧠 Peak RAM / Footprint</div>
+              <div id="bench-stat-mem" style="font-size: 1.6rem; font-weight: 800; color: #fbbf24;">-- <span style="font-size: 0.9rem; font-weight: 500;">GB</span></div>
+              <div id="bench-stat-mem-desc" style="font-size: 0.7rem; color: #64748b; margin-top: 4px;">Unified Memory peak usage</div>
+            </div>
+          </div>
+
+          <!-- Benchmark Config & Controls Card -->
+          <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--card-border); border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 14px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+              <span style="font-size: 0.88rem; font-weight: 600; color: #f1f5f9;">Test Workload Presets:</span>
+              <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('speed')">⚡ Quick Speed (50 tokens)</button>
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('coding')">💻 Python Coding (100 tokens)</button>
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('longqa')">📚 Long Context QA (250 tokens)</button>
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('reasoning')">🧠 Deep Reasoning (1000 tokens)</button>
+                <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 4px 10px;" onclick="selectBenchmarkPreset('full')">🏆 Full Analysis (1500 tokens)</button>
+              </div>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 6px;">
+              <label for="bench-prompt-input" style="font-size: 0.76rem; color: var(--text-muted);">Benchmark Prompt:</label>
+              <textarea id="bench-prompt-input" rows="3" style="width: 100%; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); border-radius: 8px; color: #f8fafc; font-size: 0.82rem; padding: 10px; font-family: inherit; resize: vertical;">Explain the key concepts of quantum computing in simple terms with two everyday analogies.</textarea>
+            </div>
+
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
+              <div style="display: flex; align-items: center; gap: 12px;">
+                <label style="font-size: 0.76rem; color: var(--text-muted);">Max Tokens: <span id="bench-tokens-val" style="color: #f8fafc; font-weight: 600;">100</span></label>
+                <input type="range" id="bench-max-tokens" min="20" max="2000" step="20" value="100" oninput="document.getElementById('bench-tokens-val').innerText = this.value" style="width: 150px;">
+              </div>
+              <div style="display: flex; align-items: center; gap: 14px;">
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-muted); cursor: pointer;" title="Skip reasoning chain and generate direct answer">
+                  <input type="checkbox" id="bench-skip-think" style="accent-color: var(--accent);">
+                  <span>Skip Thinking</span>
+                </label>
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 0.76rem; color: var(--text-muted); cursor: pointer;">
+                  <input type="checkbox" id="bench-warmup-toggle" checked style="accent-color: var(--accent);">
+                  <span>Graph Warmup</span>
+                </label>
+              </div>
+              <button id="bench-run-btn" class="btn-primary" style="padding: 9px 20px; font-size: 0.84rem;" onclick="runBenchmark()">
+                🚀 Run Benchmark
+              </button>
+            </div>
+          </div>
+
+          <!-- Benchmark Output Stream Box -->
+          <div id="bench-output-container" style="display: none; background: rgba(0, 0, 0, 0.35); border: 1px solid var(--card-border); border-radius: 10px; padding: 16px;">
+            <div style="font-size: 0.72rem; text-transform: uppercase; color: var(--text-muted); margin-bottom: 8px;">Sample Output Preview:</div>
+            <div id="bench-output-text" style="font-size: 0.82rem; color: #cbd5e1; line-height: 1.6; white-space: pre-wrap; font-family: monospace;"></div>
+          </div>
+
+          <!-- Historical Runs Comparison Table -->
+          <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid var(--card-border); border-radius: 12px; padding: 16px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+              <span style="font-size: 0.85rem; font-weight: 600; color: #f1f5f9;">📊 Run History &amp; Comparison</span>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 8px;" onclick="clearBenchmarkHistory()">Clear History</button>
+            </div>
+            <div style="overflow-x: auto;">
+              <table style="width: 100%; border-collapse: collapse; font-size: 0.75rem; text-align: left;">
+                <thead>
+                  <tr style="border-bottom: 1px solid rgba(255,255,255,0.1); color: var(--text-muted);">
+                    <th style="padding: 8px 6px;">Model</th>
+                    <th style="padding: 8px 6px;">Mode</th>
+                    <th style="padding: 8px 6px;">TTFT</th>
+                    <th style="padding: 8px 6px;">Prefill</th>
+                    <th style="padding: 8px 6px;">Generation</th>
+                    <th style="padding: 8px 6px;">Peak RAM</th>
+                    <th style="padding: 8px 6px;">Tokens</th>
+                    <th style="padding: 8px 6px;">Time</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-history-tbody">
+                  <tr>
+                    <td colspan="8" style="padding: 14px; text-align: center; color: var(--text-muted);">No benchmark runs yet. Click "Run Benchmark" above to test inference speed.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- View 3: Dedicated Model Downloads Tab -->
+      <div id="main-view-downloads" class="main-view-panel" style="display: none; padding: 24px 32px; overflow-y: auto;">
+        <div style="max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; width: 100%;">
+          <!-- Hub Header -->
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px;">
+            <div>
+              <h2 style="font-size: 1.35rem; font-weight: 700; color: #f8fafc; margin-bottom: 4px; display: flex; align-items: center; gap: 10px;">
+                <span>🤗</span> Apple Silicon MLX Model Downloads
+              </h2>
+              <p style="font-size: 0.85rem; color: var(--text-muted);">
+                Download verified, 100% Apple Silicon MLX &amp; Safetensors compatible models directly to your Mac.
+              </p>
+            </div>
+            <button class="btn-secondary" style="font-size: 0.82rem; padding: 6px 14px;" onclick="loadDiscoveredModels(); loadRecommendedHfModels();">
+              ↻ Refresh Models
+            </button>
+          </div>
+
+          <!-- Live Download Progress Banner -->
+          <div id="main-hf-progress-banner" class="download-progress-container" style="display: none;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+              <div style="font-size: 0.92rem; font-weight: 600; color: #e2e8f0;" id="main-hf-progress-title">Downloading Model...</div>
+              <div style="display: flex; gap: 10px; align-items: center;">
+                <span style="font-size: 0.88rem; color: var(--accent); font-weight: 700;" id="main-hf-progress-stats">0%</span>
+                <button class="btn-secondary" style="padding: 3px 10px; font-size: 0.74rem; color: #f87171;" onclick="cancelHfDownload()">Cancel</button>
+              </div>
+            </div>
+            <div class="progress-bar-bg" style="height: 8px;">
+              <div class="progress-bar-fill" id="main-hf-progress-bar"></div>
+            </div>
+            <div style="display: flex; justify-content: space-between; font-size: 0.8rem; color: var(--text-muted);">
+              <span id="main-hf-progress-file">Preparing...</span>
+              <span id="main-hf-progress-speed">0 MB/s</span>
+            </div>
+          </div>
+
+          <!-- Download Destination Path setting -->
+          <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--card-border); border-radius: 10px; padding: 14px 18px; display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+              <label style="font-size: 0.82rem; font-weight: 600; color: #cbd5e1; display: flex; align-items: center; gap: 8px;">
+                📁 <span>Custom Download Destination Path:</span>
+              </label>
+              <button type="button" class="btn-secondary" style="font-size: 0.72rem; padding: 2px 8px; border-radius: 4px;" onclick="resetHfDestPath()">Reset Default</button>
+            </div>
+            <input type="text" id="main-hf-dest-path-input" value="~/.lmstudio/models" placeholder="e.g. ~/.lmstudio/models or /Volumes/ExternalSSD/models" style="font-family: monospace; font-size: 0.84rem; padding: 8px 12px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); border-radius: 6px; color: #f8fafc; width: 100%; box-sizing: border-box;" oninput="syncDestInputs(this.value)" />
+            <div style="font-size: 0.75rem; color: var(--text-muted);">
+              Models will be stored here and automatically scanned &amp; available in the model list upon completion.
+            </div>
+          </div>
+
+          <!-- Sub Tabs: Curated vs Custom -->
+          <div class="tabs" style="margin-bottom: 0;">
+            <button class="tab-btn active" id="main-tab-btn-curated" onclick="switchHubTab('curated')">⭐ Verified Compatible Models</button>
+            <button class="tab-btn" id="main-tab-btn-custom" onclick="switchHubTab('custom')">🔍 Download Any Hugging Face Repo ID</button>
+          </div>
+
+          <!-- Curated Tab Content -->
+          <div id="main-hub-tab-curated" class="tab-content active" style="padding: 0;">
+            <div class="hf-model-grid" id="main-hf-recommended-list">
+              <div style="font-size: 0.85rem; color: var(--text-muted); padding: 20px;">Loading recommended models...</div>
+            </div>
+          </div>
+
+          <!-- Custom Tab Content -->
+          <div id="main-hub-tab-custom" class="tab-content" style="padding: 0;">
+            <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--card-border); border-radius: 10px; padding: 20px; display: flex; flex-direction: column; gap: 14px;">
+              <div style="font-size: 0.95rem; font-weight: 600;">Download any model repository from Hugging Face:</div>
+              <div style="display: flex; gap: 10px;">
+                <input type="text" id="main-hf-custom-repo-input" placeholder="e.g. mlx-community/Llama-3.2-1B-Instruct-4bit" style="flex: 1; padding: 9px 12px; font-size: 0.85rem;" />
+                <button class="btn btn-primary" onclick="downloadMainCustomHfModel()">⬇️ Download</button>
+              </div>
+              <div style="font-size: 0.82rem; color: var(--text-muted); line-height: 1.6;">
+                💡 <strong>Compatibility Tip:</strong> The local runtime natively supports <code>safetensors</code> checkpoints and <code>mlx-quantized</code> 4-bit / 8-bit repositories (e.g. models from <code>mlx-community/*</code>). GGUF binary files are not supported.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Integration Guide Modal -->
+  <div class="modal-overlay" id="integration-modal" onclick="closeIntegrationModal(event)">
+    <div class="modal-card" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <div class="modal-title">Connect External Apps & CLIs</div>
+        <button class="btn-secondary" onclick="closeIntegrationModal()">✕</button>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn active" onclick="switchTab('claude')">Claude Code</button>
+        <button class="tab-btn" onclick="switchTab('codex')">Codex CLI</button>
+        <button class="tab-btn" onclick="switchTab('continue')">Continue</button>
+        <button class="tab-btn" onclick="switchTab('chatgpt')">ChatGPT App / LibreChat</button>
+        <button class="tab-btn" onclick="switchTab('python')">Python SDK / cURL</button>
+      </div>
+
+      <!-- Claude Code Tab -->
+      <div id="tab-claude" class="tab-content active">
+        <p>Ensure you have clicked <strong>⚡ Load Model</strong> first, then connect Anthropic's <strong>Claude Code</strong> CLI directly to llmrt:</p>
+        <pre><code>export ANTHROPIC_BASE_URL="http://localhost:8000"
+export ANTHROPIC_API_KEY="llmrt"
+claude</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
+        <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">
+          llmrt returns recognized model tool requests as Anthropic <code>tool_use</code> blocks. Claude Code runs its own tools and returns results to llmrt; shell and filesystem operations are not run by the server. Tool selection depends on the loaded model following the supplied tool schema and prompt.
+        </p>
+        <div style="margin-top: 14px; padding: 12px; border-radius: 8px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border);">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+            <span style="font-size: 0.84rem; font-weight: 600;">Test Loaded Model for Claude Code</span>
+            <button class="btn-secondary" style="font-size: 0.78rem; padding: 5px 12px;" onclick="testIntegration('claude')">🔍 Test Connection</button>
+          </div>
+          <div id="claude-check-result" style="margin-top: 8px; font-size: 0.8rem; display: none;"></div>
+        </div>
+      </div>
+
+      <!-- Codex CLI Tab -->
+      <div id="tab-codex" class="tab-content">
+        <p>OpenAI Codex CLI connects to llmrt using the OpenAI <strong>Responses API</strong> protocol (<code>POST /v1/responses</code>) with <code>wire_api = "responses"</code>:</p>
+        <pre><code>model = "default"
+model_provider = "llmrt"
+
+[model_providers.llmrt]
+name = "llmrt"
+base_url = "http://localhost:8000/v1"
+wire_api = "responses"</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
+        <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">
+          Add this definition to your user configuration at <code>~/.codex/config.toml</code>.<br>
+          <em>Important:</em> Codex requires <code>wire_api = "responses"</code> and rejects Chat Completions endpoints. Codex also ignores provider configurations in project-local config files for security. llmrt provides dedicated <code>/v1/responses</code> streaming and will never silently edit your personal config files.
+          When a model requests a function, llmrt returns a Responses API <code>function_call</code>; Codex executes the tool and sends the result back. llmrt does not run shell or filesystem commands.
+        </p>
+        <div style="margin-top: 14px; padding: 12px; border-radius: 8px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border);">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+            <span style="font-size: 0.84rem; font-weight: 600;">Test Loaded Model for Codex</span>
+            <button class="btn-secondary" style="font-size: 0.78rem; padding: 5px 12px;" onclick="testIntegration('codex')">🔍 Test Connection</button>
+          </div>
+          <div id="codex-check-result" style="margin-top: 8px; font-size: 0.8rem; display: none;"></div>
+        </div>
+      </div>
+
+      <!-- Continue Tab -->
+      <div id="tab-continue" class="tab-content">
+        <p>Configure Continue extension for VS Code / JetBrains in <code>~/.continue/config.json</code>:</p>
+        <pre><code>{
+  "models": [
+    {
+      "title": "llmrt (Local Streamed Model)",
+      "provider": "openai",
+      "model": "default",
+      "apiBase": "http://localhost:8000/v1",
+      "apiKey": "llmrt"
+    }
+  ]
+}</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
+        <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">Continue connects via the OpenAI Chat Completions protocol (<code>/v1/chat/completions</code>).</p>
+      </div>
+
+      <!-- ChatGPT Tab -->
+      <div id="tab-chatgpt" class="tab-content">
+        <p>Point ChatGPT desktop app, OpenWebUI, or LibreChat to your local runtime:</p>
+        <div style="background: rgba(0,0,0,0.3); padding: 12px; border-radius: 8px;">
+          <div><strong>Base URL:</strong> <code>http://localhost:8000/v1</code></div>
+          <div style="margin-top: 6px;"><strong>API Key:</strong> <code>llmrt</code></div>
+          <div style="margin-top: 6px;"><strong>Model Name:</strong> <code id="modal-model-name">default</code></div>
+        </div>
+      </div>
+
+      <!-- Python SDK Tab -->
+      <div id="tab-python" class="tab-content">
+        <p>Call the OpenAI standard API from Python:</p>
+        <pre><code>from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="llmrt")
+stream = client.chat.completions.create(
+    model="default",
+    messages=[{"role": "user", "content": "Write quicksort in python"}],
+    stream=True
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
+      </div>
+  <!-- Hugging Face Model Downloader Modal -->
+  <div class="modal-overlay" id="hf-modal" onclick="closeHfModal(event)">
+    <div class="modal-card" style="max-width: 820px;" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title" style="display: flex; align-items: center; gap: 8px;">
+            <span>🤗</span> Download from Hugging Face Hub
+          </div>
+          <div style="font-size: 0.82rem; color: var(--text-muted); margin-top: 2px;">
+            Verified 100% compatible models on Apple Silicon (MLX & Safetensors)
+          </div>
+        </div>
+        <button class="btn-secondary" onclick="closeHfModal()">✕</button>
+      </div>
+
+      <!-- Live Download Progress Banner -->
+      <div id="hf-progress-banner" class="download-progress-container" style="display: none;">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <div style="font-size: 0.88rem; font-weight: 600; color: #e2e8f0;" id="hf-progress-title">Downloading Model...</div>
+          <div style="display: flex; gap: 10px; align-items: center;">
+            <span style="font-size: 0.82rem; color: var(--accent); font-weight: 600;" id="hf-progress-stats">0%</span>
+            <button class="btn-secondary" style="padding: 2px 8px; font-size: 0.72rem; color: #f87171;" onclick="cancelHfDownload()">Cancel</button>
+          </div>
+        </div>
+        <div class="progress-bar-bg">
+          <div class="progress-bar-fill" id="hf-progress-bar"></div>
+        </div>
+        <div style="display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--text-muted);">
+          <span id="hf-progress-file">Preparing...</span>
+          <span id="hf-progress-speed">0 MB/s</span>
+        </div>
+      </div>
+
+      <!-- Download Destination Setting -->
+      <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--card-border); border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; display: flex; flex-direction: column; gap: 6px;">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <label style="font-size: 0.78rem; font-weight: 600; color: #cbd5e1; display: flex; align-items: center; gap: 6px;">
+            📁 <span>Custom Download Destination Path:</span>
+          </label>
+          <button type="button" class="btn-secondary" style="font-size: 0.70rem; padding: 2px 8px; border-radius: 4px;" onclick="resetHfDestPath()">Reset Default</button>
+        </div>
+        <input type="text" id="hf-dest-path-input" value="~/.lmstudio/models" placeholder="e.g. ~/.lmstudio/models or /Volumes/ExternalSSD/models" style="font-family: monospace; font-size: 0.8rem; padding: 7px 10px; background: rgba(0,0,0,0.3); border: 1px solid var(--card-border); border-radius: 6px; color: #f8fafc; width: 100%; box-sizing: border-box;" />
+        <div style="font-size: 0.72rem; color: var(--text-muted);">
+          Models will be downloaded into this folder and immediately registered for scanning &amp; execution.
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn active" id="tab-btn-curated" onclick="switchHfTab('curated')">⭐ Compatible Models (Recommended)</button>
+        <button class="tab-btn" id="tab-btn-custom" onclick="switchHfTab('custom')">🔍 Custom Repo ID</button>
+      </div>
+
+      <!-- Curated Models Tab -->
+      <div id="hf-tab-curated" class="tab-content active">
+        <div class="hf-model-grid" id="hf-recommended-list">
+          <div style="font-size: 0.85rem; color: var(--text-muted); padding: 20px;">Loading recommended models...</div>
+        </div>
+      </div>
+
+      <!-- Custom Repo ID Tab -->
+      <div id="hf-tab-custom" class="tab-content">
+        <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--card-border); border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="font-size: 0.88rem; font-weight: 600;">Download Any Hugging Face Model:</div>
+          <div style="display: flex; gap: 10px;">
+            <input type="text" id="hf-custom-repo-input" placeholder="e.g. mlx-community/Llama-3.2-1B-Instruct-4bit" style="flex: 1;" />
+            <button class="btn btn-primary" onclick="downloadCustomHfModel()">⬇️ Download</button>
+          </div>
+          <div style="font-size: 0.78rem; color: var(--text-muted); line-height: 1.5;">
+            💡 <strong>Compatibility Tip:</strong> The local runtime natively supports <code>safetensors</code> checkpoints and <code>mlx-quantized</code> 4-bit / 8-bit repositories (e.g. models from <code>mlx-community/*</code>). GGUF binary files are not currently runnable directly.
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
