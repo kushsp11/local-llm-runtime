@@ -188,6 +188,108 @@ class KVCache:
 
         return self._k, self._v
 
+    def truncate(self, target_len: int) -> None:
+        """Truncates the accumulated KV cache to target_len in-place.
+
+        Parameters
+        ----------
+        target_len : int
+            New sequence length. Must satisfy 0 <= target_len <= self._seq_len.
+            If target_len == self._seq_len, this is a no-op.
+            If target_len == 0, calls self.reset().
+
+        Raises
+        ------
+        KVCacheError
+            If target_len < 0 or target_len > self._seq_len.
+        """
+        if target_len < 0 or target_len > self._seq_len:
+            raise KVCacheError(f"Invalid target_len {target_len} for seq_len {self._seq_len}")
+
+        if target_len == self._seq_len:
+            return
+
+        if target_len == 0:
+            self.reset()
+            return
+
+        if self.residency_manager is not None and self._blocks:
+            kept_blocks: list[KVBlock] = []
+            for b in self._blocks:
+                if b.end_pos <= target_len:
+                    kept_blocks.append(b)
+                elif b.start_pos < target_len < b.end_pos:
+                    keep_cnt = target_len - b.start_pos
+                    old_bytes = b.size_bytes
+                    prev_tokens = b.token_count
+                    b.token_count = keep_cnt
+                    if b.k_device is not None:
+                        try:
+                            import mlx.core as mx
+                            if isinstance(b.k_device, mx.array):
+                                b.k_device = b.k_device[:, :keep_cnt, :]
+                                b.v_device = b.v_device[:, :keep_cnt, :]
+                                mx.eval(b.k_device, b.v_device)
+                                if b.k_host is not None and b.k_host != b"cpu_list":
+                                    b.k_host = bytes(memoryview(b.k_device))
+                                    b.v_host = bytes(memoryview(b.v_device))
+                            else:
+                                b.k_device = [b.k_device[h][:keep_cnt] for h in range(b.num_kv_heads)]
+                                b.v_device = [b.v_device[h][:keep_cnt] for h in range(b.num_kv_heads)]
+                        except ImportError:
+                            b.k_device = [b.k_device[h][:keep_cnt] for h in range(b.num_kv_heads)]
+                            b.v_device = [b.v_device[h][:keep_cnt] for h in range(b.num_kv_heads)]
+                    elif b.k_host is not None and b.k_host != b"cpu_list":
+                        try:
+                            import mlx.core as mx
+                            dtype = mx.bfloat16 if "bfloat16" in b.dtype_str else (mx.float16 if "16" in b.dtype_str else mx.float32)
+                            k_arr = mx.array(memoryview(b.k_host), dtype=mx.uint8).view(dtype).reshape(b.num_kv_heads, prev_tokens, b.head_dim)
+                            v_arr = mx.array(memoryview(b.v_host), dtype=mx.uint8).view(dtype).reshape(b.num_kv_heads, prev_tokens, b.head_dim)
+                            k_arr = k_arr[:, :keep_cnt, :]
+                            v_arr = v_arr[:, :keep_cnt, :]
+                            mx.eval(k_arr, v_arr)
+                            b.k_host = bytes(memoryview(k_arr))
+                            b.v_host = bytes(memoryview(v_arr))
+                        except Exception:
+                            pass
+                    new_bytes = b.size_bytes
+                    if b.residency_state == KVResidencyState.DEVICE:
+                        with self.residency_manager._lock:
+                            self.residency_manager.resident_bytes = max(
+                                0, self.residency_manager.resident_bytes - (old_bytes - new_bytes)
+                            )
+                    kept_blocks.append(b)
+                else:
+                    self.page_table.unregister_page(b.block_id)
+                    with self.residency_manager._lock:
+                        self.residency_manager._blocks.pop(b.block_id, None)
+                        if b.residency_state == KVResidencyState.DEVICE:
+                            self.residency_manager.resident_bytes = max(
+                                0, self.residency_manager.resident_bytes - b.size_bytes
+                            )
+
+            self._blocks = kept_blocks
+            self._seq_len = sum(b.token_count for b in self._blocks)
+
+        if self._k is not None:
+            try:
+                import mlx.core as mx
+                if isinstance(self._k, mx.array):
+                    self._k = self._k[:, :target_len, :]
+                    self._v = self._v[:, :target_len, :]
+                    mx.eval(self._k, self._v)
+                elif isinstance(self._k, list):
+                    for h in range(self.num_kv_heads):
+                        self._k[h] = self._k[h][:target_len]
+                        self._v[h] = self._v[h][:target_len]
+            except ImportError:
+                if isinstance(self._k, list):
+                    for h in range(self.num_kv_heads):
+                        self._k[h] = self._k[h][:target_len]
+                        self._v[h] = self._v[h][:target_len]
+
+            self._seq_len = target_len
+
     def reset(self) -> None:
         """Clear the cache for a new generation sequence."""
         self._k = None

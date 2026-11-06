@@ -203,6 +203,19 @@ class CausalLM:
         self.last_generated_token_ids: list[int] = []
         self.last_speculative_engine: Any | None = None
 
+        # Prompt prefix caching (Milestone 2)
+        from llmrt.execution.prefix_cache import PromptPrefixCache
+        self.prefix_cache = PromptPrefixCache(
+            max_tokens=16384,
+            min_reuse_tokens=16,
+            kv_budget_bytes=self.kv_budget_bytes,
+        )
+        self.last_prefix_hit_tokens: int = 0
+        self.last_prefix_prefilled_tokens: int = 0
+        self.last_prefix_hit_ratio: float = 0.0
+        self.total_prefix_hit_tokens: int = 0
+        self.total_prefix_prefilled_tokens: int = 0
+
     # ------------------------------------------------------------------
     # Weight buffer retrieval
     # ------------------------------------------------------------------
@@ -607,6 +620,7 @@ class CausalLM:
         use_batched_prefill: bool = False,
         chunk_size: int | None = None,
         repetition_penalty: float = 1.0,
+        use_prefix_cache: bool = True,
     ) -> list[int]:
         """Generate tokens autoregressively from a prompt.
 
@@ -626,6 +640,8 @@ class CausalLM:
             Chunk size for batched prefill (default 128).
         repetition_penalty : float
             Repetition penalty factor (default 1.0 = disabled).
+        use_prefix_cache : bool
+            Whether to reuse KV cache states for prompt prefixes (default True).
 
         Returns
         -------
@@ -678,14 +694,37 @@ class CausalLM:
                 except Exception:
                     pass
 
-        # Reset state for fresh generation
-        self.reset()
+        # Phase A: Prompt Prefill with Prefix Reuse
+        pfx_hit = 0
+        N = len(prompt_ids)
+        if use_prefix_cache and hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+            P = self.prefix_cache.match_prefix(prompt_ids)
+            if P >= self.prefix_cache.min_reuse_tokens:
+                capped_P = min(P, N - 1)
+                if self.prefix_cache.restore_decoder_state(self.multi_layer_decoder, capped_P, prompt_ids):
+                    pfx_hit = capped_P
 
-        # Phase A: Prompt Prefill
-        if use_batched_prefill:
-            h_last = self.prefill_batch(prompt_ids, chunk_size=chunk_size)
+        if pfx_hit > 0:
+            suffix_ids = prompt_ids[pfx_hit:]
+            if use_batched_prefill:
+                h_last = self.prefill_batch(suffix_ids, chunk_size=chunk_size)
+            else:
+                h_last = self.prefill(suffix_ids)
+            self.last_prefix_hit_tokens = pfx_hit
+            self.last_prefix_prefilled_tokens = N - pfx_hit
+            self.last_prefix_hit_ratio = pfx_hit / N
+            self.total_prefix_hit_tokens += pfx_hit
+            self.total_prefix_prefilled_tokens += (N - pfx_hit)
         else:
-            h_last = self.prefill(prompt_ids)
+            self.reset()
+            if use_batched_prefill:
+                h_last = self.prefill_batch(prompt_ids, chunk_size=chunk_size)
+            else:
+                h_last = self.prefill(prompt_ids)
+            self.last_prefix_hit_tokens = 0
+            self.last_prefix_prefilled_tokens = N
+            self.last_prefix_hit_ratio = 0.0
+            self.total_prefix_prefilled_tokens += N
 
         first_logits = self.compute_logits(h_last)
         first_token = self.sample_greedy(first_logits, repetition_penalty=repetition_penalty, history=prompt_ids)
@@ -697,6 +736,16 @@ class CausalLM:
             self.multi_layer_decoder.step(x_fin, self._backend)
             self.last_generated_token_ids = list(generated_ids)
             self.total_generated_tokens += len(generated_ids)
+            if use_prefix_cache and hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+                try:
+                    snaps = [
+                        (dec.kv_cache._k, dec.kv_cache._v)
+                        for dec in self.multi_layer_decoder._decoders
+                        if dec.kv_cache is not None and dec.kv_cache._k is not None
+                    ]
+                except Exception:
+                    snaps = None
+                self.prefix_cache.update(prompt_ids, generated_ids, kv_snapshots=snaps)
             return generated_ids
 
         # Phase B: Decode loop
@@ -718,6 +767,26 @@ class CausalLM:
 
         self.last_generated_token_ids = list(generated_ids)
         self.total_generated_tokens += len(generated_ids)
+
+        if use_prefix_cache and hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+            actual_len = self.multi_layer_decoder.step_count
+            valid_seq = (prompt_ids + generated_ids)[:actual_len]
+            if len(valid_seq) >= len(prompt_ids):
+                reg_prompt = prompt_ids
+                reg_gen = valid_seq[len(prompt_ids):]
+            else:
+                reg_prompt = valid_seq
+                reg_gen = []
+            try:
+                snaps = [
+                    (dec.kv_cache._k[:, :actual_len, :], dec.kv_cache._v[:, :actual_len, :])
+                    for dec in self.multi_layer_decoder._decoders
+                    if dec.kv_cache is not None and dec.kv_cache._k is not None
+                ]
+            except Exception:
+                snaps = None
+            self.prefix_cache.update(reg_prompt, reg_gen, kv_snapshots=snaps)
+
         return generated_ids
 
     def generate_text(
@@ -745,6 +814,7 @@ class CausalLM:
         temperature: float = 0.0,
         top_p: float = 1.0,
         top_k: int = 0,
+        use_prefix_cache: bool = True,
     ):
         """Generate tokens autoregressively, yielding each decoded text token in real-time."""
         if max_new_tokens < 0:
@@ -789,12 +859,37 @@ class CausalLM:
                 except Exception:
                     pass
 
-        self.reset()
+        # Phase A: Prompt Prefill with Prefix Reuse
+        pfx_hit = 0
+        N = len(prompt_ids)
+        if use_prefix_cache and hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+            P = self.prefix_cache.match_prefix(prompt_ids)
+            if P >= self.prefix_cache.min_reuse_tokens:
+                capped_P = min(P, N - 1)
+                if self.prefix_cache.restore_decoder_state(self.multi_layer_decoder, capped_P, prompt_ids):
+                    pfx_hit = capped_P
 
-        if use_batched_prefill:
-            h_last = self.prefill_batch(prompt_ids, chunk_size=chunk_size)
+        if pfx_hit > 0:
+            suffix_ids = prompt_ids[pfx_hit:]
+            if use_batched_prefill:
+                h_last = self.prefill_batch(suffix_ids, chunk_size=chunk_size)
+            else:
+                h_last = self.prefill(suffix_ids)
+            self.last_prefix_hit_tokens = pfx_hit
+            self.last_prefix_prefilled_tokens = N - pfx_hit
+            self.last_prefix_hit_ratio = pfx_hit / N
+            self.total_prefix_hit_tokens += pfx_hit
+            self.total_prefix_prefilled_tokens += (N - pfx_hit)
         else:
-            h_last = self.prefill(prompt_ids)
+            self.reset()
+            if use_batched_prefill:
+                h_last = self.prefill_batch(prompt_ids, chunk_size=chunk_size)
+            else:
+                h_last = self.prefill(prompt_ids)
+            self.last_prefix_hit_tokens = 0
+            self.last_prefix_prefilled_tokens = N
+            self.last_prefix_hit_ratio = 0.0
+            self.total_prefix_prefilled_tokens += N
 
         first_logits = self.compute_logits(h_last)
         first_token = self.sample_greedy(
@@ -808,53 +903,73 @@ class CausalLM:
 
         detok = StreamingDetokenizer(self.tokenizer)
         generated_ids: list[int] = [first_token]
-        if first_token in stop_set or max_new_tokens == 1:
-            x_fin = self.embed(first_token)
-            self.multi_layer_decoder.step(x_fin, self._backend)
-            self.last_generated_token_ids = list(generated_ids)
-            self.total_generated_tokens += 1
-            if first_token not in stop_set:
-                chunk = detok.add_token(first_token)
-                fin = detok.finalize()
-                out = (chunk or "") + (fin or "")
-                if out:
-                    yield out
-            return
+        try:
+            if first_token in stop_set or max_new_tokens == 1:
+                x_fin = self.embed(first_token)
+                self.multi_layer_decoder.step(x_fin, self._backend)
+                self.last_generated_token_ids = list(generated_ids)
+                self.total_generated_tokens += 1
+                if first_token not in stop_set:
+                    chunk = detok.add_token(first_token)
+                    fin = detok.finalize()
+                    out = (chunk or "") + (fin or "")
+                    if out:
+                        yield out
+                return
 
-        chunk = detok.add_token(first_token)
-        if chunk:
-            yield chunk
-
-        curr_token = first_token
-        while len(generated_ids) < max_new_tokens:
-            next_token, _ = self.decode_step(
-                curr_token,
-                repetition_penalty=repetition_penalty,
-                history=prompt_ids + generated_ids,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-            )
-            generated_ids.append(next_token)
-            if next_token in stop_set:
-                x_eos = self.embed(next_token)
-                self.multi_layer_decoder.step(x_eos, self._backend)
-                break
-            chunk = detok.add_token(next_token)
+            chunk = detok.add_token(first_token)
             if chunk:
                 yield chunk
-            curr_token = next_token
 
-        final_chunk = detok.finalize()
-        if final_chunk:
-            yield final_chunk
+            curr_token = first_token
+            while len(generated_ids) < max_new_tokens:
+                next_token, _ = self.decode_step(
+                    curr_token,
+                    repetition_penalty=repetition_penalty,
+                    history=prompt_ids + generated_ids,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                )
+                generated_ids.append(next_token)
+                if next_token in stop_set:
+                    x_eos = self.embed(next_token)
+                    self.multi_layer_decoder.step(x_eos, self._backend)
+                    break
+                chunk = detok.add_token(next_token)
+                if chunk:
+                    yield chunk
+                curr_token = next_token
 
-        if len(generated_ids) == max_new_tokens and generated_ids[-1] not in stop_set:
-            x_last = self.embed(generated_ids[-1])
-            self.multi_layer_decoder.step(x_last, self._backend)
+            final_chunk = detok.finalize()
+            if final_chunk:
+                yield final_chunk
 
-        self.last_generated_token_ids = list(generated_ids)
-        self.total_generated_tokens += len(generated_ids)
+            if len(generated_ids) == max_new_tokens and generated_ids[-1] not in stop_set:
+                x_last = self.embed(generated_ids[-1])
+                self.multi_layer_decoder.step(x_last, self._backend)
+
+            self.last_generated_token_ids = list(generated_ids)
+            self.total_generated_tokens += len(generated_ids)
+        finally:
+            if use_prefix_cache and hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+                actual_len = self.multi_layer_decoder.step_count
+                valid_seq = (prompt_ids + generated_ids)[:actual_len]
+                if len(valid_seq) >= len(prompt_ids):
+                    reg_prompt = prompt_ids
+                    reg_gen = valid_seq[len(prompt_ids):]
+                else:
+                    reg_prompt = valid_seq
+                    reg_gen = []
+                try:
+                    snaps = [
+                        (dec.kv_cache._k[:, :actual_len, :], dec.kv_cache._v[:, :actual_len, :])
+                        for dec in self.multi_layer_decoder._decoders
+                        if dec.kv_cache is not None and dec.kv_cache._k is not None
+                    ]
+                except Exception:
+                    snaps = None
+                self.prefix_cache.update(reg_prompt, reg_gen, kv_snapshots=snaps)
 
     def generate_speculative_stream(
         self,
@@ -865,6 +980,7 @@ class CausalLM:
         draft_model: Any | None = None,
         eos_token_id: int | None = None,
         add_bos: bool = True,
+        use_prefix_cache: bool = True,
     ):
         """Autoregressively generate tokens accelerated by speculative decoding, yielding tokens in real time."""
         from llmrt.execution.speculative import SpeculativeConfig, SpeculativeEngine
@@ -892,81 +1008,132 @@ class CausalLM:
             else {stop_eos}
         )
 
-        self.reset()
-        h_last = self.prefill_batch(prompt_ids)
+        pfx_hit = 0
+        N = len(prompt_ids)
+        if use_prefix_cache and hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+            P = self.prefix_cache.match_prefix(prompt_ids)
+            if P >= self.prefix_cache.min_reuse_tokens:
+                capped_P = min(P, N - 1)
+                if self.prefix_cache.restore_decoder_state(self.multi_layer_decoder, capped_P, prompt_ids):
+                    pfx_hit = capped_P
+
+        if pfx_hit > 0:
+            h_last = self.prefill_batch(prompt_ids[pfx_hit:])
+            self.last_prefix_hit_tokens = pfx_hit
+            self.last_prefix_prefilled_tokens = N - pfx_hit
+            self.last_prefix_hit_ratio = pfx_hit / N
+            self.total_prefix_hit_tokens += pfx_hit
+            self.total_prefix_prefilled_tokens += (N - pfx_hit)
+        else:
+            self.reset()
+            h_last = self.prefill_batch(prompt_ids)
+            self.last_prefix_hit_tokens = 0
+            self.last_prefix_prefilled_tokens = N
+            self.last_prefix_hit_ratio = 0.0
+            self.total_prefix_prefilled_tokens += N
+
         first_logits = self.compute_logits(h_last)
         first_token = self.sample_greedy(first_logits)
 
         detok = StreamingDetokenizer(self.tokenizer)
         generated_ids: list[int] = [first_token]
-        if first_token in stop_set or max_new_tokens == 1:
-            x_fin = self.embed(first_token)
-            self.multi_layer_decoder.step(x_fin, self._backend)
+        try:
+            if first_token in stop_set or max_new_tokens == 1:
+                x_fin = self.embed(first_token)
+                self.multi_layer_decoder.step(x_fin, self._backend)
+                self.last_generated_token_ids = list(generated_ids)
+                self.total_generated_tokens += 1
+                if first_token not in stop_set:
+                    chunk = detok.add_token(first_token)
+                    fin = detok.finalize()
+                    out = (chunk or "") + (fin or "")
+                    if out:
+                        yield out
+                return
+
+            chunk = detok.add_token(first_token)
+            if chunk:
+                yield chunk
+
+            spec_cfg = SpeculativeConfig(draft_k=draft_k, mode=speculative_mode)
+            spec_engine = SpeculativeEngine(
+                target_model=self,
+                config=spec_cfg,
+                draft_model=draft_model,
+            )
+            self.last_speculative_engine = spec_engine
+
+            full_sequence = prompt_ids + generated_ids
+
+            while len(generated_ids) < max_new_tokens:
+                remaining = max_new_tokens - len(generated_ids)
+                candidates = spec_engine.propose_draft(full_sequence)
+                if remaining < len(candidates):
+                    candidates = candidates[:remaining]
+
+                step_res = spec_engine.verify_step(full_sequence, candidates, eos_token_id=stop_set)
+
+                for tok in step_res.accepted_tokens:
+                    generated_ids.append(tok)
+                    full_sequence.append(tok)
+                    if tok in stop_set:
+                        break
+                    chunk = detok.add_token(tok)
+                    if chunk:
+                        yield chunk
+                    if len(generated_ids) >= max_new_tokens:
+                        break
+
+                if generated_ids[-1] in stop_set or len(generated_ids) >= max_new_tokens:
+                    break
+
+                if step_res.bonus_token is not None and len(generated_ids) < max_new_tokens:
+                    b_tok = step_res.bonus_token
+                    generated_ids.append(b_tok)
+                    full_sequence.append(b_tok)
+                    if b_tok in stop_set:
+                        break
+                    chunk = detok.add_token(b_tok)
+                    if chunk:
+                        yield chunk
+                    if b_tok == stop_eos:
+                        break
+
+            final_chunk = detok.finalize()
+            if final_chunk:
+                yield final_chunk
+
+            # Ensure any remaining emitted tokens in generated_ids are stepped into multi_layer_decoder
+            # so the KV cache matches the full sequence (prompt_ids + generated_ids)
+            curr_step = self.multi_layer_decoder.step_count
+            total_expected = len(prompt_ids) + len(generated_ids)
+            if curr_step < total_expected:
+                missing_tokens = (prompt_ids + generated_ids)[curr_step:total_expected]
+                for m_tok in missing_tokens:
+                    x_m = self.embed(m_tok)
+                    self.multi_layer_decoder.step(x_m, self._backend)
+
             self.last_generated_token_ids = list(generated_ids)
-            self.total_generated_tokens += 1
-            if first_token not in stop_set:
-                chunk = detok.add_token(first_token)
-                fin = detok.finalize()
-                out = (chunk or "") + (fin or "")
-                if out:
-                    yield out
-            return
-
-        chunk = detok.add_token(first_token)
-        if chunk:
-            yield chunk
-
-        spec_cfg = SpeculativeConfig(draft_k=draft_k, mode=speculative_mode)
-        spec_engine = SpeculativeEngine(
-            target_model=self,
-            config=spec_cfg,
-            draft_model=draft_model,
-        )
-        self.last_speculative_engine = spec_engine
-
-        full_sequence = prompt_ids + generated_ids
-
-        while len(generated_ids) < max_new_tokens:
-            remaining = max_new_tokens - len(generated_ids)
-            candidates = spec_engine.propose_draft(full_sequence)
-            if remaining < len(candidates):
-                candidates = candidates[:remaining]
-
-            step_res = spec_engine.verify_step(full_sequence, candidates, eos_token_id=stop_set)
-
-            for tok in step_res.accepted_tokens:
-                generated_ids.append(tok)
-                full_sequence.append(tok)
-                if tok in stop_set:
-                    break
-                chunk = detok.add_token(tok)
-                if chunk:
-                    yield chunk
-                if len(generated_ids) >= max_new_tokens:
-                    break
-
-            if generated_ids[-1] in stop_set or len(generated_ids) >= max_new_tokens:
-                break
-
-            if step_res.bonus_token is not None and len(generated_ids) < max_new_tokens:
-                b_tok = step_res.bonus_token
-                generated_ids.append(b_tok)
-                full_sequence.append(b_tok)
-                if b_tok in stop_set:
-                    break
-                chunk = detok.add_token(b_tok)
-                if chunk:
-                    yield chunk
-                if b_tok == stop_eos:
-                    break
-
-        final_chunk = detok.finalize()
-        if final_chunk:
-            yield final_chunk
-
-        self.last_generated_token_ids = list(generated_ids)
-        self.total_generated_tokens += len(generated_ids)
-
+            self.total_generated_tokens += len(generated_ids)
+        finally:
+            if use_prefix_cache and hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+                actual_len = self.multi_layer_decoder.step_count
+                valid_seq = (prompt_ids + generated_ids)[:actual_len]
+                if len(valid_seq) >= len(prompt_ids):
+                    reg_prompt = prompt_ids
+                    reg_gen = valid_seq[len(prompt_ids):]
+                else:
+                    reg_prompt = valid_seq
+                    reg_gen = []
+                try:
+                    snaps = [
+                        (dec.kv_cache._k[:, :actual_len, :], dec.kv_cache._v[:, :actual_len, :])
+                        for dec in self.multi_layer_decoder._decoders
+                        if dec.kv_cache is not None and dec.kv_cache._k is not None
+                    ]
+                except Exception:
+                    snaps = None
+                self.prefix_cache.update(reg_prompt, reg_gen, kv_snapshots=snaps)
 
     # ------------------------------------------------------------------
     # Reset
@@ -975,10 +1142,17 @@ class CausalLM:
     def reset(self) -> None:
         """Reset KV caches and operational counters for a new generation."""
         self.multi_layer_decoder.reset()
+        if hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+            self.prefix_cache.active_prefix_tokens = ()
         self.prefill_token_count = 0
         self.decode_token_count = 0
         self.prefill_latency_s = 0.0
         self.decode_latency_s = 0.0
+
+    def clear_prefix_cache(self) -> None:
+        """Explicitly clear all prompt prefix cache state."""
+        if hasattr(self, "prefix_cache") and self.prefix_cache is not None:
+            self.prefix_cache.clear()
 
     # ------------------------------------------------------------------
     # Telemetry and introspection

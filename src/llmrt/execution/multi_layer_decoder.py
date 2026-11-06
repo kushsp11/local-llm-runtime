@@ -569,6 +569,21 @@ class MultiLayerIncrementalDecoder:
     # Reset for new generation sequence
     # ------------------------------------------------------------------
 
+    def truncate(self, target_len: int) -> None:
+        """Truncate KV caches across all layer decoders to target_len.
+
+        Parameters
+        ----------
+        target_len : int
+            Target sequence length to preserve.
+        """
+        for dec in self._decoders:
+            if hasattr(dec, "kv_cache") and dec.kv_cache is not None:
+                dec.kv_cache.truncate(target_len)
+            if hasattr(dec, "step_count"):
+                dec.step_count = target_len
+        self.step_count = target_len
+
     def reset(self) -> None:
         """Reset all per-layer KV caches and counters for a new sequence."""
         for dec in self._decoders:
