@@ -91,3 +91,20 @@ def test_tool_call_defaults_and_toolsearch_fallback():
     assert len(calls2) == 1
     assert calls2[0]["name"] == "ToolSearchNoDefault"
     assert calls2[0]["arguments"] == {"query": "search code", "max_results": 5}
+
+    # Model called Bash with empty arguments {}
+    bash_tools = [
+        {
+            "name": "Bash",
+            "input_schema": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        }
+    ]
+    raw_bash = '<tool_call>{"name":"Bash","arguments":{}}</tool_call>'
+    text_bash, calls_bash = parse_tool_output(raw_bash, bash_tools)
+    assert len(calls_bash) == 1
+    assert calls_bash[0]["name"] == "Bash"
+    assert calls_bash[0]["arguments"] == {"command": ""}

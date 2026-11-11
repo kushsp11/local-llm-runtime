@@ -166,6 +166,12 @@ def apply_schema_defaults(args: Any, schema: dict[str, Any]) -> Any:
                             result[prop_name] = 10
                     elif prop_type == "boolean":
                         result[prop_name] = False
+                    elif prop_type == "string" and prop_name in ("command", "cmd", "query", "input", "prompt", "path"):
+                        result[prop_name] = ""
+                    elif prop_type == "array":
+                        result[prop_name] = []
+                    elif prop_type == "object":
+                        result[prop_name] = {}
             elif isinstance(result[prop_name], dict) and prop_schema.get("type") == "object":
                 result[prop_name] = apply_schema_defaults(result[prop_name], prop_schema)
 
