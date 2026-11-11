@@ -132,7 +132,7 @@ let chatHistory = [];
         if (outputText) {
           const rawOutput = data.sample_output || '';
           if (rawOutput.includes('<think>')) {
-            const closedMatch = rawOutput.match(/<think>([\\s\\S]*?)<\\/think>([\\s\\S]*)/i);
+            const closedMatch = rawOutput.match(/<think>([\s\S]*?)<\/think>([\s\S]*)/i);
             if (closedMatch) {
               const thoughts = closedMatch[1].trim();
               const answer = closedMatch[2].trim();
@@ -144,7 +144,7 @@ let chatHistory = [];
                 <div style="margin-top: 6px;">${escapeHtml(answer || '(No answer text generated after thinking)')}</div>
               `;
             } else {
-              const openMatch = rawOutput.match(/<think>([\\s\\S]*)/i);
+              const openMatch = rawOutput.match(/<think>([\s\S]*)/i);
               const thoughts = openMatch ? openMatch[1].trim() : rawOutput;
               outputText.innerHTML = `
                 <details class="thought-box" open>
@@ -977,7 +977,7 @@ let chatHistory = [];
       }
       const selectedModel = discoveredModels.find(m => m.path === selectedModelPath);
       if (selectedModel && selectedModel.is_supported === false) {
-        alert(`Cannot load ${selectedModel.name}:\\n\\n${selectedModel.unsupported_reason}`);
+        alert(`Cannot load ${selectedModel.name}:\n\n${selectedModel.unsupported_reason}`);
         appendNotice('assistant', `⚠️ <strong>Cannot Load ${selectedModel.name}:</strong><br>${selectedModel.unsupported_reason}`);
         return;
       }
@@ -1029,7 +1029,7 @@ let chatHistory = [];
           }, 1200);
         } else {
           const errText = (data && data.error && data.error.message) || data.message || 'Unknown error occurred while loading';
-          alert('Error loading model:\\n\\n' + errText);
+          alert('Error loading model:\n\n' + errText);
           appendNotice('assistant', `❌ <strong>Load Failed:</strong> ${errText}`);
           loadBtn.innerHTML = originalText;
           loadBtn.disabled = false;
@@ -1217,7 +1217,7 @@ let chatHistory = [];
           if (done) break;
 
           sseBuffer += decoder.decode(value, { stream: true });
-          const lines = sseBuffer.split('\\n');
+          const lines = sseBuffer.split('\n');
           // Retain the trailing incomplete line in the buffer
           sseBuffer = lines.pop() || '';
 
@@ -1307,7 +1307,7 @@ let chatHistory = [];
       let html = escapeHtml(str);
 
       // Code blocks ```lang ... ```
-      html = html.replace(/```([a-zA-Z0-9_-]*)\\n([\\s\\S]*?)```/g, (match, lang, code) => {
+      html = html.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (match, lang, code) => {
         return `<pre><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button><code>${code.trim()}</code></pre>`;
       });
 
@@ -1315,11 +1315,11 @@ let chatHistory = [];
       html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
 
       // Bold & Italic
-      html = html.replace(/\\*\\*([^\\*]+)\\*\\*/g, '<strong>$1</strong>');
-      html = html.replace(/\\*([^\\*]+)\\*/g, '<em>$1</em>');
+      html = html.replace(/\*\*([^\*]+)\*\*/g, '<strong>$1</strong>');
+      html = html.replace(/\*([^\*]+)\*/g, '<em>$1</em>');
 
       // Paragraph newlines
-      html = html.replace(/\\n/g, '<br>');
+      html = html.replace(/\n/g, '<br>');
       return html;
     }
 
@@ -1335,13 +1335,13 @@ let chatHistory = [];
             thoughtHtml = `<details class="thought-box" open><summary><span class="thinking-dot"></span> 💭 Thinking...</summary><div class="thought-content">${cleanThoughts}</div></details>`;
           }
         } else if (text && (/<think>/i.test(text) || /<thought>/i.test(text))) {
-          const closedMatch = text.match(/<(think|thought)>([\\s\\S]*?)<\\/\\1>/i);
+          const closedMatch = text.match(/<(think|thought)>([\s\S]*?)<\/\1>/i);
           if (closedMatch) {
             const cleanThoughts = escapeHtml(closedMatch[2].trim());
             thoughtHtml = `<details class="thought-box"><summary>💭 Thought Process (Click to expand)</summary><div class="thought-content">${cleanThoughts}</div></details>`;
-            text = text.replace(/<(think|thought)>[\\s\\S]*?<\\/\\1>\\s*/gi, '');
+            text = text.replace(/<(think|thought)>[\s\S]*?<\/\1>\s*/gi, '');
           } else {
-            const openMatch = text.match(/<(think|thought)>([\\s\\S]*)$/i);
+            const openMatch = text.match(/<(think|thought)>([\s\S]*)$/i);
             if (openMatch) {
               const cleanThoughts = escapeHtml(openMatch[2].trim());
               if (isDone) {
@@ -1349,17 +1349,17 @@ let chatHistory = [];
               } else {
                 thoughtHtml = `<details class="thought-box" open><summary><span class="thinking-dot"></span> 💭 Thinking...</summary><div class="thought-content">${cleanThoughts}</div></details>`;
               }
-              text = text.replace(/<(think|thought)>[\\s\\S]*$/gi, '');
+              text = text.replace(/<(think|thought)>[\s\S]*$/gi, '');
             }
           }
         }
       } else if (text) {
         // showReasoning is false: ensure ANY embedded tags are stripped completely
-        text = text.replace(/<(think|thought|reasoning)>[\\s\\S]*?<\\/\\1>\\s*/gi, '');
-        text = text.replace(/<\\|thought\\|>[\\s\\S]*?<\\|\\/thought\\|>\\s*/gi, '');
-        text = text.replace(/\\[(THINK|THOUGHT|REASONING)\\][\\s\\S]*?\\[\\/\\1\\]\\s*/gi, '');
-        text = text.replace(/<(think|thought|reasoning)>[\\s\\S]*$/gi, '');
-        text = text.replace(/^[\\s\\S]*?<\\/(think|thought|reasoning)>\\s*/gi, '');
+        text = text.replace(/<(think|thought|reasoning)>[\s\S]*?<\/\1>\s*/gi, '');
+        text = text.replace(/<\|thought\|>[\s\S]*?<\|\/thought\|>\s*/gi, '');
+        text = text.replace(/\[(THINK|THOUGHT|REASONING)\][\s\S]*?\[\/\1\]\s*/gi, '');
+        text = text.replace(/<(think|thought|reasoning)>[\s\S]*$/gi, '');
+        text = text.replace(/^[\s\S]*?<\/(think|thought|reasoning)>\s*/gi, '');
       }
 
       if (!text && !thoughtHtml) return '';
