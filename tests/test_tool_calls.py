@@ -108,3 +108,58 @@ def test_tool_call_defaults_and_toolsearch_fallback():
     assert len(calls_bash) == 1
     assert calls_bash[0]["name"] == "Bash"
     assert calls_bash[0]["arguments"] == {"command": ""}
+
+
+def test_parse_qwen_xml_function_call():
+    tools = [
+        {
+            "name": "Bash",
+            "input_schema": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+        {
+            "name": "ToolSearch",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer"},
+                },
+                "required": ["query"],
+            },
+        },
+    ]
+
+    # Nested in <tool_call>
+    qwen_raw_1 = (
+        "Let me check files.\n"
+        "<tool_call>\n"
+        "<function=Bash>\n"
+        "<parameter=command>\n"
+        "ls -la\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    text1, calls1 = parse_tool_output(qwen_raw_1, tools)
+    assert text1 == "Let me check files."
+    assert len(calls1) == 1
+    assert calls1[0]["name"] == "Bash"
+    assert calls1[0]["arguments"] == {"command": "ls -la"}
+
+    # Direct <function=...> without <tool_call> wrapper
+    qwen_raw_2 = (
+        "Searching tools:\n"
+        "<function=ToolSearch>\n"
+        "<parameter=query>code exploration</parameter>\n"
+        "<parameter=max_results>10</parameter>\n"
+        "</function>"
+    )
+    text2, calls2 = parse_tool_output(qwen_raw_2, tools)
+    assert text2 == "Searching tools:"
+    assert len(calls2) == 1
+    assert calls2[0]["name"] == "ToolSearch"
+    assert calls2[0]["arguments"] == {"query": "code exploration", "max_results": 10}

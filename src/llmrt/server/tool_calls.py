@@ -233,6 +233,31 @@ def tool_prompt(tools: list[dict[str, Any]], choice: Any = None) -> str:
     )
 
 
+def _parse_qwen_function_call(text: str) -> list[dict[str, Any]]:
+    """Parse Qwen-style XML function calls:
+    <function=func_name>
+    <parameter=param1>val1</parameter>
+    <parameter=param2>val2</parameter>
+    </function>
+    """
+    results: list[dict[str, Any]] = []
+    fn_pattern = re.compile(r"<function=([a-zA-Z0-9_\-]+)>(.*?)(?:</function>|$)", re.DOTALL)
+    param_pattern = re.compile(r"<parameter=([a-zA-Z0-9_\-]+)>(.*?)(?:</parameter>|$)", re.DOTALL)
+    for fn_match in fn_pattern.finditer(text):
+        name = fn_match.group(1).strip()
+        body = fn_match.group(2)
+        args: dict[str, Any] = {}
+        for p_match in param_pattern.finditer(body):
+            p_name = p_match.group(1).strip()
+            p_val = p_match.group(2).strip()
+            try:
+                args[p_name] = json.loads(p_val)
+            except Exception:
+                args[p_name] = p_val
+        results.append({"name": name, "arguments": args})
+    return results
+
+
 def parse_tool_output(
     output: str,
     tools: list[dict[str, Any]],
@@ -246,11 +271,12 @@ def parse_tool_output(
     calls: list[dict[str, Any]] = []
     spans: list[tuple[int, int]] = []
     pattern = re.compile(
-        r"<tool_call>(.*?)</tool_call>"
+        r"<tool_call>(.*?)(?:</tool_call>|$)"
         r"|<\|tool_call\|>(.*?)(?:<\|/tool_call\|>|$)"
         r"|\[TOOL_CALLS\]\s*(\[.*?\])"
         r"|<｜tool▁call▁begin｜>(.*?)<｜tool▁call▁end｜>"
-        r"|<\|action_start\|><\|plugin\|>(.*?)<\|action_end\|>",
+        r"|<\|action_start\|><\|plugin\|>(.*?)<\|action_end\|>"
+        r"|(<function=[a-zA-Z0-9_\-]+>.*?(?:</function>|$))",
         re.DOTALL,
     )
     for match in pattern.finditer(output):
@@ -262,9 +288,12 @@ def parse_tool_output(
             if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
                 raw = "\n".join(lines[1:-1]).strip()
 
+        # Qwen-style XML tool calls: <function=name><parameter=k>v</parameter></function>
+        if "<function=" in raw:
+            parsed = _parse_qwen_function_call(raw)
         # DeepSeek's native tool-call form places the function name before a
         # separator and JSON arguments after it.
-        if "<｜tool▁sep｜>" in raw:
+        elif "<｜tool▁sep｜>" in raw:
             name, raw_args = raw.split("<｜tool▁sep｜>", 1)
             raw_args = raw_args.strip()
             if raw_args.startswith("```"):
