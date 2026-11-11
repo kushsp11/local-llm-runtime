@@ -427,23 +427,40 @@ class OpenAIHTTPRequestHandler(
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def is_client_connected(self) -> bool:
+        """Check if the client TCP connection is still alive and open."""
+        try:
+            sock = getattr(self, "connection", None)
+            if sock is None:
+                return False
+            import select
+            import socket
+            r, _, x = select.select([sock], [], [sock], 0)
+            if x:
+                return False
+            if r:
+                peek = sock.recv(1, socket.MSG_PEEK)
+                if len(peek) == 0:
+                    return False
+            return True
+        except (socket.error, OSError, AttributeError):
+            return False
+
     def _write_sse_event(self, data_obj: dict[str, Any]) -> None:
         """Send an SSE data event."""
-        try:
-            payload_str = f"data: {json.dumps(data_obj, ensure_ascii=False)}\n\n"
-            self.wfile.write(payload_str.encode("utf-8"))
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        if not self.is_client_connected():
+            raise BrokenPipeError("Client disconnected")
+        payload_str = f"data: {json.dumps(data_obj, ensure_ascii=False)}\n\n"
+        self.wfile.write(payload_str.encode("utf-8"))
+        self.wfile.flush()
 
     def _write_sse_raw(self, raw_data: str) -> None:
         """Send raw SSE string (e.g. data: [DONE])."""
-        try:
-            payload_str = f"data: {raw_data}\n\n"
-            self.wfile.write(payload_str.encode("utf-8"))
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        if not self.is_client_connected():
+            raise BrokenPipeError("Client disconnected")
+        payload_str = f"data: {raw_data}\n\n"
+        self.wfile.write(payload_str.encode("utf-8"))
+        self.wfile.flush()
 
 
 __all__ = ["OpenAIHTTPRequestHandler"]

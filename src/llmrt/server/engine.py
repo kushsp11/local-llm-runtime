@@ -593,6 +593,7 @@ class LLMRTEngine:
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
+        is_cancelled: Any | None = None,
     ) -> Generator[str, None, dict[str, Any]]:
         """Yield generated chunks in real-time under thread lock."""
         with self._lock:
@@ -619,13 +620,23 @@ class LLMRTEngine:
                     top_k=top_k,
                 )
 
-            for chunk in gen:
-                if not chunk:
-                    continue
-                if any(eos_tag in chunk for eos_tag in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>")):
-                    break
-                token_count += 1
-                yield chunk
+            try:
+                for chunk in gen:
+                    if is_cancelled is not None and is_cancelled():
+                        logger.info("Generation cancelled early by client disconnect or abort")
+                        break
+                    if not chunk:
+                        continue
+                    if any(eos_tag in chunk for eos_tag in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>")):
+                        break
+                    token_count += 1
+                    yield chunk
+            finally:
+                if hasattr(gen, "close"):
+                    try:
+                        gen.close()
+                    except Exception:
+                        pass
 
             elapsed = time.perf_counter() - t0
             return self.get_telemetry(elapsed=elapsed, tokens=token_count)

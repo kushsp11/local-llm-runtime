@@ -358,6 +358,8 @@ class IntegrationsRoutesMixin:
         self._send_sse_headers(prompt=prompt)
 
         def send_anthropic_event(event_type: str, data_dict: dict[str, Any]) -> None:
+            if not self.is_client_connected():
+                raise BrokenPipeError("Client disconnected")
             msg = f"event: {event_type}\ndata: {json.dumps(data_dict, ensure_ascii=False)}\n\n"
             self.wfile.write(msg.encode("utf-8"))
             self.wfile.flush()
@@ -398,6 +400,7 @@ class IntegrationsRoutesMixin:
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                is_cancelled=lambda: not self.is_client_connected(),
             )
             for item in stream_filter.filter_chunks(gen):
                 token_count += 1
@@ -465,8 +468,8 @@ class IntegrationsRoutesMixin:
                     "type": "message_stop",
                 },
             )
-        except (BrokenPipeError, ConnectionResetError):
-            logger.debug("Client disconnected during Anthropic stream")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            logger.info("Client disconnected during Anthropic stream; generation aborted early.")
 
     def _sync_codex_response(
         self: OpenAIHTTPRequestHandler,
@@ -583,6 +586,8 @@ class IntegrationsRoutesMixin:
         self._send_sse_headers(prompt=prompt)
 
         def send_codex_event(event_type: str, data_dict: dict[str, Any]) -> None:
+            if not self.is_client_connected():
+                raise BrokenPipeError("Client disconnected")
             msg = f"event: {event_type}\ndata: {json.dumps(data_dict, ensure_ascii=False)}\n\n"
             self.wfile.write(msg.encode("utf-8"))
             self.wfile.flush()
@@ -643,6 +648,7 @@ class IntegrationsRoutesMixin:
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                is_cancelled=lambda: not self.is_client_connected(),
             )
             for item in stream_filter.filter_chunks(raw_gen):
                 if item.text:
@@ -715,8 +721,8 @@ class IntegrationsRoutesMixin:
                     },
                 },
             )
-        except (BrokenPipeError, ConnectionResetError):
-            logger.debug("Client disconnected during Codex stream")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            logger.info("Client disconnected during Codex stream; generation aborted early.")
         except Exception as e:
             logger.error("Error during Codex streaming: %s", e)
 

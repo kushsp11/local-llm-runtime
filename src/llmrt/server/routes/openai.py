@@ -303,6 +303,7 @@ class OpenAIRoutesMixin:
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                is_cancelled=lambda: not self.is_client_connected(),
             )
             for item in stream_filter.filter_chunks(gen):
                 delta_payload: dict[str, Any] = {}
@@ -342,8 +343,8 @@ class OpenAIRoutesMixin:
             }
             self._write_sse_event(finish_chunk)
             self._write_sse_raw("[DONE]")
-        except (BrokenPipeError, ConnectionResetError):
-            logger.debug("Client disconnected during chat stream")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            logger.info("Client disconnected during chat stream; generation aborted early.")
 
     def _sync_completion_response(
         self: OpenAIHTTPRequestHandler,
@@ -425,6 +426,7 @@ class OpenAIRoutesMixin:
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                is_cancelled=lambda: not self.is_client_connected(),
             )
             for item in stream_filter.filter_chunks(gen):
                 chunk_text = item.text or (item.reasoning if include_reasoning else "")
@@ -462,8 +464,8 @@ class OpenAIRoutesMixin:
             }
             self._write_sse_event(finish_chunk)
             self._write_sse_raw("[DONE]")
-        except (BrokenPipeError, ConnectionResetError):
-            logger.debug("Client disconnected during completion stream")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            logger.info("Client disconnected during completion stream; generation aborted early.")
 
 
 __all__ = ["OpenAIRoutesMixin"]
