@@ -135,6 +135,43 @@ def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "") -> t
     return True, None
 
 
+def apply_schema_defaults(args: Any, schema: dict[str, Any]) -> Any:
+    """Populate default or sensible fallback values for missing properties in tool arguments.
+
+    If a tool defines a default value in its schema properties, or if a standard
+    tool like ToolSearch omits an expected pagination/count property (e.g. max_results),
+    this ensures the call is not dropped unnecessarily due to minor argument omissions.
+    """
+    if not isinstance(args, dict) or not isinstance(schema, dict):
+        return args
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return args
+
+    result = dict(args)
+    required = set(schema.get("required", [])) if isinstance(schema.get("required"), list) else set()
+
+    for prop_name, prop_schema in props.items():
+        if isinstance(prop_schema, dict):
+            if prop_name not in result:
+                if "default" in prop_schema:
+                    result[prop_name] = prop_schema["default"]
+                elif prop_name in required:
+                    # Provide sensible canonical defaults for common agent parameters
+                    prop_type = prop_schema.get("type")
+                    if prop_type == "integer" or prop_type == "number":
+                        if prop_name == "max_results":
+                            result[prop_name] = 5
+                        elif prop_name == "limit":
+                            result[prop_name] = 10
+                    elif prop_type == "boolean":
+                        result[prop_name] = False
+            elif isinstance(result[prop_name], dict) and prop_schema.get("type") == "object":
+                result[prop_name] = apply_schema_defaults(result[prop_name], prop_schema)
+
+    return result
+
+
 def validate_tool_arguments(args: Any, schema: dict[str, Any]) -> tuple[bool, str | None]:
     """Validate parsed tool arguments against a JSON schema."""
     if not isinstance(args, dict):
@@ -257,9 +294,12 @@ def parse_tool_output(
             if name not in allowed or (required_name and name != required_name) or not isinstance(args, dict):
                 continue
 
-            # Validate against tool's JSON schema
+            # Populate defaults for missing fields from schema if available
             tool_def = tools_by_name.get(name, {})
             schema = tool_def.get("input_schema", {})
+            args = apply_schema_defaults(args, schema)
+
+            # Validate against tool's JSON schema
             is_valid, err_msg = validate_tool_arguments(args, schema)
             if not is_valid:
                 logger.warning("Tool call '%s' failed schema validation: %s", name, err_msg)

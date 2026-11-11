@@ -50,3 +50,44 @@ def test_normalize_tool_schemas_and_replay_tool_results():
     r_messages = responses_messages([{"type": "function_call_output", "call_id": "c1", "output": "file data"}])
     assert "file data" in a_messages[0]["content"]
     assert "file data" in r_messages[0]["content"]
+
+
+def test_tool_call_defaults_and_toolsearch_fallback():
+    tools = [
+        {
+            "name": "ToolSearch",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer", "default": 5},
+                },
+                "required": ["query", "max_results"],
+            },
+        },
+        {
+            "name": "ToolSearchNoDefault",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer"},
+                },
+                "required": ["query", "max_results"],
+            },
+        },
+    ]
+
+    # Model omitted max_results for ToolSearch with schema default: 5
+    raw1 = '<tool_call>{"name":"ToolSearch","arguments":{"query":"find files"}}</tool_call>'
+    text1, calls1 = parse_tool_output(raw1, tools)
+    assert len(calls1) == 1
+    assert calls1[0]["name"] == "ToolSearch"
+    assert calls1[0]["arguments"] == {"query": "find files", "max_results": 5}
+
+    # Model omitted max_results for ToolSearch without explicit schema default
+    raw2 = '<tool_call>{"name":"ToolSearchNoDefault","arguments":{"query":"search code"}}</tool_call>'
+    text2, calls2 = parse_tool_output(raw2, tools)
+    assert len(calls2) == 1
+    assert calls2[0]["name"] == "ToolSearchNoDefault"
+    assert calls2[0]["arguments"] == {"query": "search code", "max_results": 5}
