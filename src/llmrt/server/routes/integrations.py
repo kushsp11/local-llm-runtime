@@ -18,8 +18,7 @@ class IntegrationsRoutesMixin:
 
     def _handle_anthropic_messages(self: OpenAIHTTPRequestHandler) -> None:
         """Handle Anthropic Messages API (POST /v1/messages) for Claude Code and Anthropic clients."""
-        if self.engine.model is None:
-            self._send_json_error(400, "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+        if not self._ensure_model_loaded():
             return
 
         body = self._read_json_body()
@@ -119,8 +118,7 @@ class IntegrationsRoutesMixin:
 
     def _handle_codex_responses(self: OpenAIHTTPRequestHandler) -> None:
         """Handle OpenAI Responses API (POST /v1/responses, POST /responses) for Codex CLI."""
-        if self.engine.model is None:
-            self._send_json_error(400, "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+        if not self._ensure_model_loaded():
             return
 
         body = self._read_json_body()

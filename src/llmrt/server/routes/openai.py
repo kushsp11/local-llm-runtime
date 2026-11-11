@@ -63,8 +63,7 @@ class OpenAIRoutesMixin:
 
     def _handle_chat_completions(self: OpenAIHTTPRequestHandler) -> None:
         """Handle /v1/chat/completions."""
-        if self.engine.model is None:
-            self._send_json_error(400, "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+        if not self._ensure_model_loaded():
             return
 
         body = self._read_json_body()
@@ -141,8 +140,7 @@ class OpenAIRoutesMixin:
 
     def _handle_completions(self: OpenAIHTTPRequestHandler) -> None:
         """Handle /v1/completions."""
-        if self.engine.model is None:
-            self._send_json_error(400, "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.")
+        if not self._ensure_model_loaded():
             return
 
         body = self._read_json_body()

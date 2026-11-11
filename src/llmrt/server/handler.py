@@ -33,6 +33,28 @@ class OpenAIHTTPRequestHandler(
 
     MAX_REQUEST_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MB limit
 
+    def _ensure_model_loaded(self) -> bool:
+        """Ensure a model is loaded in memory, auto-loading the configured model if idle."""
+        if self.engine.model is not None:
+            return True
+        from pathlib import Path
+
+        model_path = self.engine.config.model_path or self.engine.model_name
+        if model_path and Path(model_path).exists():
+            logger.info("Auto-loading default configured model for incoming request: %s", model_path)
+            try:
+                self.engine.switch_model(self.engine.config)
+                return True
+            except Exception as e:
+                logger.error("Failed to auto-load configured model %s: %s", model_path, e)
+                self._send_json_error(500, f"Failed to auto-load configured model: {e}")
+                return False
+        self._send_json_error(
+            400,
+            "No model is currently loaded in memory. Please select a model and click '⚡ Load Model' in the UI first.",
+        )
+        return False
+
     def log_message(self, format: str, *args: Any) -> None:
         """Suppress default HTTP server stderr spew; log at debug level."""
         logger.debug("%s - - [%s] %s", self.address_string(), self.log_date_time_string(), format % args)
