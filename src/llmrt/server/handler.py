@@ -46,9 +46,17 @@ class OpenAIHTTPRequestHandler(
             ]
             paths = {str(Path(model["path"]).resolve()) for model in matches}
             current_path = str(Path(self.engine.model_name).resolve()) if self.engine.model_name else None
-            if current_path and requested in (Path(current_path).name, current_path):
+            req_lower = requested.lower()
+            if current_path and (
+                requested in (Path(current_path).name, current_path)
+                or req_lower in (Path(current_path).name.lower(), current_path.lower())
+                or req_lower in ("default", "local", "model")
+            ):
                 return self.engine.model is not None or self._ensure_model_loaded()
             if not paths:
+                # If a model is already loaded and request specifies a generic/client default model, use active model
+                if self.engine.model is not None:
+                    return True
                 self._send_json_error(404, f"Unknown or unsupported model '{requested}'. See GET /v1/models.")
                 return False
             if len(paths) != 1:
