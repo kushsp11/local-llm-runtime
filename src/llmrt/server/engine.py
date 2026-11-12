@@ -30,6 +30,10 @@ class LLMRTEngine:
         from llmrt.server.settings import SettingsManager
         self.settings_manager = settings_manager or SettingsManager()
         self._lock = threading.Lock()
+        # Keep request model selection and generation together. The engine lock
+        # protects generation itself; this lock prevents another request from
+        # switching models between selection and generation.
+        self.request_lock = threading.Lock()
         self.model_name = config.model_path
         self.pin_model: bool = False
         self.idle_ttl_minutes: int = 0
@@ -380,11 +384,8 @@ class LLMRTEngine:
         tool_choice: Any = None,
     ) -> str:
         """Format OpenAI chat messages into appropriate model prompt text."""
-        tool_instruction = ""
         model_tools: list[dict[str, Any]] = []
         if tools:
-            from llmrt.server.tool_calls import tool_prompt
-            tool_instruction = tool_prompt(tools, tool_choice)
             model_tools = [{
                 "type": "function",
                 "function": {
@@ -393,31 +394,81 @@ class LLMRTEngine:
                     "parameters": tool.get("input_schema", {"type": "object"}),
                 },
             } for tool in tools]
-            messages = [dict(message) for message in messages]
-            system = next((m for m in messages if m.get("role") == "system"), None)
-            if system is None:
-                messages.insert(0, {"role": "system", "content": tool_instruction})
-            else:
-                system["content"] = str(system.get("content", "")) + tool_instruction
-        # 1. Prefer native tokenizer chat template if available
-        if (
+        messages = [dict(message) for message in messages]
+
+        # Prefer the model's tool-aware template. It owns both the tool schema
+        # rendering and the expected call syntax, so don't mix in our fallback
+        # JSON protocol when this path succeeds.
+        has_chat_template = (
             self.model is not None
             and hasattr(self.model, "tokenizer")
             and getattr(self.model.tokenizer, "chat_template", None)
             and hasattr(self.model.tokenizer, "apply_chat_template")
-        ):
+        )
+        if has_chat_template:
             try:
+                template_messages = [dict(message) for message in messages]
+                tool_instruction = ""
+                if model_tools:
+                    from llmrt.server.tool_calls import TOOL_FOLLOW_THROUGH_INSTRUCTION
+                    tool_instruction = TOOL_FOLLOW_THROUGH_INSTRUCTION
+                choice_type = tool_choice.get("type") if isinstance(tool_choice, dict) else tool_choice
+                if model_tools and choice_type in ("required", "any"):
+                    tool_instruction += " " + (
+                        "You must call exactly one available tool using the call format specified by this model's template."
+                    )
+                elif model_tools and isinstance(tool_choice, dict):
+                    function = tool_choice.get("function")
+                    name = tool_choice.get("name") or (
+                        function.get("name") if isinstance(function, dict) else None
+                    )
+                    if name:
+                        tool_instruction += " " + (
+                            f"You must call the tool named {name} using the call format specified by this model's template."
+                        )
+                if tool_instruction:
+                    system = next((m for m in template_messages if m.get("role") == "system"), None)
+                    if system is None:
+                        template_messages.insert(0, {"role": "system", "content": tool_instruction})
+                    else:
+                        system["content"] = str(system.get("content", "")) + "\n\n" + tool_instruction
                 template_kwargs = {"tokenize": False, "add_generation_prompt": True}
                 if model_tools:
                     template_kwargs["tools"] = model_tools
-                prompt = self.model.tokenizer.apply_chat_template(messages, **template_kwargs)
+                prompt = self.model.tokenizer.apply_chat_template(template_messages, **template_kwargs)
                 if prompt:
                     m_lower = (self.model_name or "").lower()
                     if skip_thinking and any(k in m_lower for k in ("r1", "qwq", "reasoning")):
                         prompt += "<think>\n\n</think>\n\n"
                     return prompt
             except Exception as e:
-                logger.debug("apply_chat_template failed, using fallback: %s", e)
+                logger.debug("Tool-aware chat template failed, trying fallback: %s", e)
+
+        if tools:
+            from llmrt.server.tool_calls import tool_prompt
+            tool_instruction = tool_prompt(tools, tool_choice)
+            system = next((m for m in messages if m.get("role") == "system"), None)
+            if system is None:
+                messages.insert(0, {"role": "system", "content": tool_instruction})
+            else:
+                system["content"] = str(system.get("content", "")) + tool_instruction
+
+        # If native tool rendering failed, retain the fallback instruction but
+        # still use the tokenizer's regular chat formatting when available.
+        if has_chat_template:
+            try:
+                prompt = self.model.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                if prompt:
+                    m_lower = (self.model_name or "").lower()
+                    if skip_thinking and any(k in m_lower for k in ("r1", "qwq", "reasoning")):
+                        prompt += "<think>\n\n</think>\n\n"
+                    return prompt
+            except Exception as e:
+                logger.debug("Regular chat template failed, using manual fallback: %s", e)
 
         formatted_messages = list(messages)
         if not any(m.get("role") == "system" for m in formatted_messages):

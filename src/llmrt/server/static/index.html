@@ -129,7 +129,7 @@
             <div class="control-help">
               Separate KV-cache budget for conversation history and attention key-value states. This is accounted separately from streamed model weights; both use the Mac's unified memory.
             </div>
-            <input type="range" id="kv-budget-mb" min="16.0" max="4096.0" step="16.0" value="256.0" oninput="updateKvVal(this.value)">
+            <input type="range" id="kv-budget-mb" min="16.0" max="8192.0" step="16.0" value="256.0" oninput="updateKvVal(this.value)">
             <div style="display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap;">
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(64)">64 MB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(128)">128 MB</button>
@@ -137,6 +137,9 @@
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(512)">512 MB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(1024)">1 GB</button>
               <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(2048)">2 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(4096)">4 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(6144)">6 GB</button>
+              <button type="button" class="btn-secondary" style="font-size: 0.68rem; padding: 2px 7px; border-radius: 4px;" onclick="setKvBudget(8192)">8 GB</button>
             </div>
           </div>
 
@@ -529,9 +532,10 @@
       <!-- Claude Code Tab -->
       <div id="tab-claude" class="tab-content active">
         <p>Ensure you have clicked <strong>⚡ Load Model</strong> first, then connect Anthropic's <strong>Claude Code</strong> CLI directly to llmrt:</p>
-        <pre><code>export ANTHROPIC_BASE_URL="http://localhost:8000"
-export ANTHROPIC_API_KEY="llmrt"
-claude</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
+        <pre><code id="claude-setup-snippet">Load a model to generate its Claude Code setup.</code><button class="copy-code-btn" onclick="copySnippet(this)">Copy</button></pre>
+        <p id="claude-context-note" style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">
+          The copied command will use the loaded model's context limit after accounting for its KV budget.
+        </p>
         <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">
           llmrt returns recognized model tool requests as Anthropic <code>tool_use</code> blocks. Claude Code runs its own tools and returns results to llmrt; shell and filesystem operations are not run by the server. Tool selection depends on the loaded model following the supplied tool schema and prompt.
         </p>

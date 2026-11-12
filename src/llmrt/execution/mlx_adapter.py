@@ -61,26 +61,79 @@ class MLXModelAdapter:
         # Inspect model config for metadata and estimate KV cache footprint
         self.is_moe = False
         self._bytes_per_kv_token = 0
+        self.max_context_tokens: int | None = None
         self.last_kv_tokens = 0
         self.last_kv_bytes = 0
         try:
             cfg = getattr(self.model, "config", None) or getattr(self.model, "args", None)
-            if cfg is not None:
-                if getattr(cfg, "num_experts", 0) > 1 or getattr(cfg, "num_local_experts", 0) > 1:
-                    self.is_moe = True
-                n_layers = getattr(cfg, "num_hidden_layers", getattr(cfg, "n_layers", 28))
-                n_kv_heads = getattr(cfg, "num_key_value_heads", getattr(cfg, "n_kv_heads", None))
-                if n_kv_heads is None:
-                    n_kv_heads = getattr(cfg, "num_attention_heads", getattr(cfg, "n_heads", 16))
-                head_dim = getattr(cfg, "head_dim", None)
-                if head_dim is None:
-                    hidden = getattr(cfg, "hidden_size", getattr(cfg, "dim", 2048))
-                    n_heads = getattr(cfg, "num_attention_heads", getattr(cfg, "n_heads", 16))
-                    head_dim = hidden // n_heads if n_heads else 128
-                # 2 for key + value, float16 (2 bytes per weight)
-                self._bytes_per_kv_token = 2 * n_layers * n_kv_heads * head_dim * 2
+            if isinstance(cfg, dict):
+                root_cfg = cfg
+            elif cfg is not None:
+                root_cfg = vars(cfg) if hasattr(cfg, "__dict__") else {}
+            else:
+                root_cfg = {}
+
+            # MLX model configs for hybrid architectures often nest transformer
+            # dimensions under text_config. Fall back to config.json because
+            # some mlx-lm models don't expose their HF config on the model.
+            if not root_cfg:
+                config_path = Path(self.model_path) / "config.json"
+                if config_path.is_file():
+                    import json
+                    with config_path.open(encoding="utf-8") as config_file:
+                        root_cfg = json.load(config_file)
+            text_cfg = root_cfg.get("text_config", {})
+            if not isinstance(text_cfg, dict):
+                text_cfg = vars(text_cfg) if hasattr(text_cfg, "__dict__") else {}
+
+            def config_value(name: str, default: Any = None) -> Any:
+                return text_cfg.get(name, root_cfg.get(name, default))
+
+            num_experts = config_value("num_experts", config_value("num_local_experts", 0))
+            self.is_moe = num_experts > 1
+            n_layers = int(config_value("num_hidden_layers", config_value("n_layers", 28)))
+            n_kv_heads = config_value("num_key_value_heads", config_value("n_kv_heads"))
+            if n_kv_heads is None:
+                n_kv_heads = config_value("num_attention_heads", config_value("n_heads", 16))
+            n_kv_heads = int(n_kv_heads)
+            head_dim = config_value("head_dim")
+            if head_dim is None:
+                hidden = int(config_value("hidden_size", config_value("dim", 2048)))
+                n_heads = int(config_value("num_attention_heads", config_value("n_heads", 16)))
+                head_dim = hidden // n_heads if n_heads else 128
+            else:
+                head_dim = int(head_dim)
+
+            max_context = config_value("max_position_embeddings")
+            if isinstance(max_context, int) and max_context > 0:
+                self.max_context_tokens = max_context
+
+            layer_types = config_value("layer_types")
+            if isinstance(layer_types, list) and len(layer_types) == n_layers:
+                # Recurrent/linear-attention layers keep a fixed-size state;
+                # only attention layers add K/V storage for every prompt token.
+                kv_layers = sum(
+                    1 for layer_type in layer_types
+                    if "linear" not in str(layer_type).lower()
+                    and "recurrent" not in str(layer_type).lower()
+                    and "mamba" not in str(layer_type).lower()
+                )
+            else:
+                kv_layers = n_layers
+            # Key + value, stored as 16-bit cache entries.
+            self._bytes_per_kv_token = 2 * kv_layers * n_kv_heads * head_dim * 2
         except Exception:
             pass
+
+    @property
+    def effective_context_tokens(self) -> int | None:
+        """Return the context limit permitted by model metadata and KV budget."""
+        if self.max_context_tokens is None:
+            return None
+        if self.kv_budget_bytes and self._bytes_per_kv_token > 0:
+            kv_limit = max(1, self.kv_budget_bytes // self._bytes_per_kv_token)
+            return min(self.max_context_tokens, kv_limit)
+        return self.max_context_tokens
 
     @property
     def kv_stats(self) -> dict[str, Any]:
@@ -160,6 +213,11 @@ class MLXModelAdapter:
         max_allowed_kv_tokens = None
         if self.kv_budget_bytes and self._bytes_per_kv_token > 0:
             max_allowed_kv_tokens = max(1, self.kv_budget_bytes // self._bytes_per_kv_token)
+        if self.max_context_tokens is not None:
+            max_allowed_kv_tokens = min(
+                max_allowed_kv_tokens or self.max_context_tokens,
+                self.max_context_tokens,
+            )
 
         # 1. Enforce KV budget on incoming prompt
         if max_allowed_kv_tokens is not None and prompt_len >= max_allowed_kv_tokens:

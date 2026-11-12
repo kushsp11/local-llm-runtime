@@ -166,6 +166,23 @@ export ANTHROPIC_API_KEY="dummy"
 claude
 ```
 
+`GET http://127.0.0.1:8000/v1/models` lists the installed, supported model IDs. Set Claude Code's `ANTHROPIC_MODEL` to one of those IDs to select a model; `llmrt` loads it on the first request and applies that model's saved settings:
+
+```bash
+export ANTHROPIC_MODEL="Qwen2.5-Coder-7B-Instruct"
+claude
+```
+
+You can also pass the ID with `claude --model <model-id>`. The Claude Code model picker is managed by Claude Code; llmrt does not populate that picker dynamically.
+
+For a custom model ID, Claude Code may assume a smaller context window than the model supports. Set its context override to the model's actual limit. For example, Qwen3.6-35B-A3B-MLX-4bit advertises 262,144 tokens; the matching per-model KV budget in llmrt must also have enough memory (about 6 GB for that model):
+
+```bash
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="262144"
+```
+
+This tells Claude Code when to compact; it does not increase the model's own context limit or llmrt's KV budget. Configure the model's KV budget in **Settings → KV cache budget**, then reload the model for the new allocation to take effect. llmrt estimates hybrid-model KV growth from full-attention layers only.
+
 If you launched `llmrt` with an API key (`--api-key your-token`):
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
@@ -186,6 +203,7 @@ OpenAI Codex requires the **OpenAI Responses API** (`/v1/responses` or `/respons
 Add the following to your `~/.codex/config.toml`:
 
 ```toml
+# Use an ID listed by GET http://127.0.0.1:8000/v1/models.
 model = "Qwen2.5-Coder-7B-Instruct"
 model_provider = "llmrt"
 
@@ -202,6 +220,8 @@ Then run Codex with your local profile:
 ```bash
 codex --profile local
 ```
+
+Codex sends the configured model ID with each Responses API request. llmrt loads that installed model on demand and applies its saved per-model settings, so changing `model` selects a different catalog entry.
 
 **Model Check**: Click **Test Codex Connection** in the Web UI Integrations modal to verify that the loaded model can generate text. Tool selection depends on the model following the supplied tool schemas and prompt.
 

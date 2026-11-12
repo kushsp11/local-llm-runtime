@@ -24,6 +24,13 @@ class ManagementRoutesMixin:
 
         models = discover_local_models()
         is_loaded = self.engine.model is not None
+        context_window = None
+        if is_loaded:
+            context_window = getattr(self.engine.model, "effective_context_tokens", None)
+            if context_window is None:
+                context_window = getattr(self.engine.model, "max_seq_len", None)
+            if not isinstance(context_window, int) or isinstance(context_window, bool) or context_window <= 0:
+                context_window = None
         payload = {
             "models": models,
             "active": self.engine.model_name if is_loaded else None,
@@ -31,6 +38,7 @@ class ManagementRoutesMixin:
             "current_model": {
                 "name": Path(self.engine.model_name).name if is_loaded and self.engine.model_name else None,
                 "path": str(Path(self.engine.model_name).resolve()) if is_loaded and self.engine.model_name else None,
+                "context_window": context_window,
                 "budget_gb": round(self.engine.config.device_capacity_bytes / (1024**3), 2),
                 "kv_budget_mb": round((self.engine.config.kv_budget_bytes or 0) / (1024**2), 1),
                 "mode": self.engine.config.execution_mode,

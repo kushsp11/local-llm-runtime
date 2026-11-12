@@ -580,7 +580,68 @@ let chatHistory = [];
     // Modal
     function openIntegrationModal() {
       document.getElementById('integration-modal').classList.add('active');
+      updateClaudeSetupSnippet();
     }
+
+    function shellQuote(value) {
+      return "'" + String(value).replace(/'/g, "'\\''") + "'";
+    }
+
+    async function updateClaudeSetupSnippet() {
+      const codeEl = document.getElementById('claude-setup-snippet');
+      const noteEl = document.getElementById('claude-context-note');
+      if (!codeEl) return;
+      const copyButton = codeEl.parentElement.querySelector('.copy-code-btn');
+      if (copyButton) copyButton.disabled = true;
+      codeEl.textContent = 'Loading model configuration...';
+
+      try {
+        const response = await fetch('/api/models');
+        if (!response.ok) throw new Error('Could not read loaded model settings');
+        const data = await response.json();
+        const current = data.current_model || {};
+        const lines = [
+          `export ANTHROPIC_BASE_URL=${shellQuote(window.location.origin)}`,
+          'export ANTHROPIC_API_KEY=llmrt',
+        ];
+        if (current.name) lines.push(`export ANTHROPIC_MODEL=${shellQuote(current.name)}`);
+        if (Number.isInteger(current.context_window) && current.context_window > 0) {
+          lines.push(`export CLAUDE_CODE_MAX_CONTEXT_TOKENS=${shellQuote(current.context_window)}`);
+          // Keep room for a full model response and tool results before Claude Code compacts.
+          // Claude Code requires this window to be at least 100k tokens.
+          const compactWindow = current.context_window - 32000;
+          if (compactWindow >= 100000) {
+            lines.push(`export CLAUDE_CODE_AUTO_COMPACT_WINDOW=${shellQuote(compactWindow)}`);
+          }
+        }
+        lines.push('claude');
+        codeEl.textContent = lines.join('\n');
+
+        if (noteEl) {
+          if (current.name && Number.isInteger(current.context_window) && current.context_window > 0) {
+            const compactWindow = current.context_window - 32000;
+            const compactNote = compactWindow >= 100000
+              ? ` Auto-compaction starts near ${compactWindow.toLocaleString()} tokens to leave room for tool results.`
+              : '';
+            noteEl.textContent = `The copied command sets Claude Code to ${current.context_window.toLocaleString()} tokens, limited by this model's configured KV budget and context window.${compactNote}`;
+          } else if (current.name) {
+            noteEl.textContent = `The copied command selects ${current.name}. No context override is available for this model.`;
+          } else {
+            noteEl.textContent = 'Load a model first. The copied command will include its model ID and effective context limit.';
+          }
+        }
+      } catch (error) {
+        codeEl.textContent = [
+          `export ANTHROPIC_BASE_URL=${shellQuote(window.location.origin)}`,
+          'export ANTHROPIC_API_KEY=llmrt',
+          'claude',
+        ].join('\n');
+        if (noteEl) noteEl.textContent = `Could not load the model context setting: ${error.message}`;
+      } finally {
+        if (copyButton) copyButton.disabled = false;
+      }
+    }
+
     function closeIntegrationModal(e) {
       document.getElementById('integration-modal').classList.remove('active');
     }

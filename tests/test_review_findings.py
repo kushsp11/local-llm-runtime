@@ -3,6 +3,7 @@ import socket
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -379,6 +380,35 @@ def test_hybrid_model_budget_and_kv_stats():
     stats = adapter.kv_stats
     assert stats["kv_budget_bytes"] == 1024 * 1024 * 512
     assert adapter.memory_stats["kv_budget_bytes"] == 1024 * 1024 * 512
+
+
+def test_hybrid_kv_estimate_counts_only_full_attention_layers():
+    model = MagicMock()
+    cfg = SimpleNamespace(
+        num_hidden_layers=40,
+        num_key_value_heads=2,
+        head_dim=256,
+        num_experts=0,
+        num_local_experts=0,
+        text_config=SimpleNamespace(
+            max_position_embeddings=262144,
+            layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 10,
+        ),
+    )
+    model.config = cfg
+
+    adapter = MLXModelAdapter(
+        "qwen-hybrid",
+        model=model,
+        tokenizer=MagicMock(),
+        kv_budget_bytes=6 * 1024**3,
+    )
+
+    # Qwen3.6 has 10 full-attention layers; linear-attention layers do not
+    # allocate a per-token K/V history.
+    assert adapter._bytes_per_kv_token == 2 * 10 * 2 * 256 * 2
+    assert adapter.max_context_tokens == 262144
+    assert adapter.effective_context_tokens == 262144
 
 
 def test_tool_call_schema_validation():

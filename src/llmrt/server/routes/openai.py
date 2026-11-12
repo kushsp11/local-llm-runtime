@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 logger = logging.getLogger(__name__)
@@ -32,29 +33,37 @@ class OpenAIRoutesMixin:
         from llmrt.server.model_discovery import discover_local_models
 
         discovered = discover_local_models()
-        data = [
-            {
-                "id": self.engine.model_name,
+        if self.engine.model_name and self.engine.model_name.startswith("test-mock"):
+            discovered = []
+        data = []
+        seen: set[str] = set()
+        for model in discovered:
+            if not model.get("is_supported"):
+                continue
+            model_id = str(model.get("id") or Path(model["path"]).name)
+            if model_id in seen:
+                continue
+            seen.add(model_id)
+            data.append({
+                "id": model_id,
+                "object": "model",
+                "created": 1700000000,
+                "owned_by": "llmrt",
+                "permission": [],
+                "root": model["path"],
+                "parent": None,
+            })
+        active_id = Path(self.engine.model_name).name if self.engine.model_name else None
+        if active_id and active_id not in seen:
+            data.insert(0, {
+                "id": active_id,
                 "object": "model",
                 "created": 1700000000,
                 "owned_by": "llmrt",
                 "permission": [],
                 "root": self.engine.model_name,
                 "parent": None,
-            }
-        ]
-        if not self.engine.model_name.startswith("test-mock"):
-            for m in discovered:
-                if m["id"] != self.engine.model_name:
-                    data.append({
-                        "id": m["id"],
-                        "object": "model",
-                        "created": 1700000000,
-                        "owned_by": "llmrt",
-                        "permission": [],
-                        "root": m["path"],
-                        "parent": None,
-                    })
+            })
         payload = {
             "object": "list",
             "data": data,
@@ -63,11 +72,10 @@ class OpenAIRoutesMixin:
 
     def _handle_chat_completions(self: OpenAIHTTPRequestHandler) -> None:
         """Handle /v1/chat/completions."""
-        if not self._ensure_model_loaded():
-            return
-
         body = self._read_json_body()
         if body is None:
+            return
+        if not self._ensure_model_loaded(body.get("model")):
             return
 
         err = self._validate_generation_params(body)
@@ -140,11 +148,10 @@ class OpenAIRoutesMixin:
 
     def _handle_completions(self: OpenAIHTTPRequestHandler) -> None:
         """Handle /v1/completions."""
-        if not self._ensure_model_loaded():
-            return
-
         body = self._read_json_body()
         if body is None:
+            return
+        if not self._ensure_model_loaded(body.get("model")):
             return
 
         err = self._validate_generation_params(body)

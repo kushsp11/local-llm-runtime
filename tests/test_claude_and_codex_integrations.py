@@ -19,6 +19,59 @@ def get_free_port() -> int:
         return s.getsockname()[1]
 
 
+def test_native_chat_template_gets_tools_without_fallback_protocol():
+    class NativeToolTokenizer:
+        chat_template = "native tool template"
+
+        def __init__(self):
+            self.messages = None
+            self.kwargs = None
+
+        def apply_chat_template(self, messages, **kwargs):
+            self.messages = messages
+            self.kwargs = kwargs
+            return "native prompt"
+
+    tokenizer = NativeToolTokenizer()
+    model = MockModelForIntegrations()
+    model.tokenizer = tokenizer
+    cfg = ServerConfig(model_path="Qwen3.6-35B-A3B-MLX-4bit", device_capacity_bytes=0)
+    engine = LLMRTEngine(cfg, model=model)
+    tools = [{
+        "name": "ToolSearch",
+        "input_schema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    }]
+
+    try:
+        prompt = engine.format_chat_prompt(
+            [{"role": "system", "content": "system instructions"}, {"role": "user", "content": "review the project"}],
+            tools=tools,
+            tool_choice={"type": "tool", "name": "ToolSearch"},
+        )
+
+        assert prompt == "native prompt"
+        assert tokenizer.kwargs["tools"][0]["function"]["name"] == "ToolSearch"
+        assert tokenizer.messages[0]["content"].startswith("system instructions")
+        assert "Available tools" not in tokenizer.messages[0]["content"]
+        assert "must call the tool named ToolSearch" in tokenizer.messages[0]["content"]
+    finally:
+        engine.stop()
+
+
+def test_model_catalog_reports_loaded_model_context_window(integration_server):
+    base_url, engine = integration_server
+    engine.model.effective_context_tokens = 131072
+
+    response = httpx.get(f"{base_url}/api/models")
+
+    assert response.status_code == 200
+    assert response.json()["current_model"]["context_window"] == 131072
+
+
 class MockModelForIntegrations:
     def __init__(self, name: str = "mock-coding-model", chunks=None) -> None:
         self.model_name = name
@@ -73,7 +126,7 @@ def test_claude_messages_sync(integration_server):
     base_url, _ = integration_server
     with httpx.Client(base_url=base_url) as client:
         payload = {
-            "model": "claude-3-5-sonnet-20241022",
+            "model": "mock-coding-model",
             "messages": [
                 {"role": "user", "content": "Write an addition function in python"}
             ],
@@ -92,12 +145,46 @@ def test_claude_messages_sync(integration_server):
         assert data["usage"]["output_tokens"] > 0
 
 
+def test_catalog_models_are_listed_and_selected_per_request(integration_server, tmp_path, monkeypatch):
+    """Client model IDs are advertised and select the matching installed model."""
+    base_url, engine = integration_server
+    model_a = tmp_path / "model-a"
+    model_b = tmp_path / "model-b"
+    model_a.mkdir()
+    model_b.mkdir()
+    catalog = [
+        {"id": path.name, "name": path.name, "repo_id": path.name, "path": str(path), "is_supported": True}
+        for path in (model_a, model_b)
+    ]
+    monkeypatch.setattr("llmrt.server.model_discovery.discover_local_models", lambda: catalog)
+
+    def switch_model(config):
+        engine.config = config
+        engine.model_name = config.model_path
+        engine.model = MockModelForIntegrations(config.model_path)
+
+    monkeypatch.setattr(engine, "switch_model", switch_model)
+    with httpx.Client(base_url=base_url) as client:
+        models = client.get("/v1/models").json()["data"]
+        assert {"model-a", "model-b"}.issubset({model["id"] for model in models})
+
+        claude = client.post("/v1/messages", json={
+            "model": "model-b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8,
+        })
+        assert claude.status_code == 200
+        assert engine.config.model_path == str(model_b.resolve())
+
+        codex = client.post("/v1/responses", json={"model": "model-a", "input": "hi"})
+        assert codex.status_code == 200
+        assert engine.config.model_path == str(model_a.resolve())
+
+
 def test_claude_messages_streaming(integration_server):
     """Verify /v1/messages streams Claude Code SSE events in correct order."""
     base_url, _ = integration_server
     with httpx.Client(base_url=base_url) as client:
         payload = {
-            "model": "claude-3-5-sonnet-20241022",
+            "model": "mock-coding-model",
             "system": "You are Claude Code.",
             "messages": [{"role": "user", "content": "Write function"}],
             "max_tokens": 32,
@@ -160,7 +247,7 @@ def test_codex_responses_sync(integration_server):
     with httpx.Client(base_url=base_url) as client:
         # String input
         payload = {
-            "model": "codex-test",
+            "model": "mock-coding-model",
             "instructions": "You are a software engineer.",
             "input": "Write a python function to add two numbers",
             "stream": False,
@@ -187,7 +274,7 @@ def test_codex_responses_structured_input(integration_server):
     base_url, _ = integration_server
     with httpx.Client(base_url=base_url) as client:
         payload = {
-            "model": "codex-test",
+            "model": "mock-coding-model",
             "instructions": "Act as a code assistant.",
             "input": [
                 {
@@ -210,7 +297,7 @@ def test_codex_responses_streaming(integration_server):
     base_url, _ = integration_server
     with httpx.Client(base_url=base_url) as client:
         payload = {
-            "model": "codex-test",
+            "model": "mock-coding-model",
             "input": "Write code",
             "stream": True,
         }
@@ -330,7 +417,7 @@ def test_anthropic_tool_use_response_and_tool_result_replay(integration_server):
 
     with httpx.Client(base_url=base_url) as client:
         response = client.post("/v1/messages", json={
-            "model": "local", "max_tokens": 50, "tools": tools,
+            "model": "mock-coding-model", "max_tokens": 50, "tools": tools,
             "messages": [{"role": "user", "content": "Read main.py"}],
         })
         assert response.status_code == 200
@@ -343,14 +430,15 @@ def test_anthropic_tool_use_response_and_tool_result_replay(integration_server):
 
         engine.model.chunks = ["Done"]
         replay = client.post("/v1/messages", json={
-            "model": "local", "max_tokens": 50, "tools": tools,
+            "model": "mock-coding-model", "max_tokens": 50, "tools": tools,
             "messages": [
                 {"role": "assistant", "content": data["content"]},
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": data["content"][0]["id"], "content": "file contents"}]},
             ],
         })
         assert replay.status_code == 200
-        assert "Tool result" in engine.model.last_prompt
+        assert "<|im_start|>tool" in engine.model.last_prompt
+        assert "[Assistant requested tool" not in engine.model.last_prompt
         assert "file contents" in engine.model.last_prompt
 
 

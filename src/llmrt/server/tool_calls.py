@@ -14,6 +14,14 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+TOOL_FOLLOW_THROUGH_INSTRUCTION = (
+    "Use the supplied tools to carry out the user's task. If you say you will inspect, "
+    "read, search, or run something, issue the corresponding tool call in this response "
+    "instead of ending with a plan. Follow the exact tool names and argument keys in "
+    "the supplied schemas. After receiving tool results, continue the task and give the "
+    "requested answer when the work is complete."
+)
+
 
 def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "") -> tuple[bool, str | None]:
     """Recursively validate arbitrary JSON data against a JSON Schema.
@@ -227,6 +235,7 @@ def tool_prompt(tools: list[dict[str, Any]], choice: Any = None) -> str:
     rendered = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
     return (
         "\n\nAvailable tools (JSON schemas): " + rendered + "\n"
+        + TOOL_FOLLOW_THROUGH_INSTRUCTION + " "
         + choice_text + " If you need a tool, respond only with this exact structure: "
         '<tool_call>{"name":"tool_name","arguments":{}}</tool_call>. '
         "Do not invent tool names or arguments. If no tool is needed, answer normally."
@@ -271,7 +280,7 @@ def parse_tool_output(
     calls: list[dict[str, Any]] = []
     spans: list[tuple[int, int]] = []
     pattern = re.compile(
-        r"<tool_call>(.*?)(?:</tool_call>|$)"
+        r"\\?<tool_call>(.*?)(?:\\?</tool_call>\\?|(?=\\?<tool_call>)|$)"
         r"|<\|tool_call\|>(.*?)(?:<\|/tool_call\|>|$)"
         r"|\[TOOL_CALLS\]\s*(\[.*?\])"
         r"|<｜tool▁call▁begin｜>(.*?)<｜tool▁call▁end｜>"
@@ -356,37 +365,97 @@ def parse_tool_output(
     return text, calls
 
 
-def anthropic_messages(messages: Any) -> list[dict[str, str]]:
-    """Flatten Anthropic text and tool-result blocks into replayable transcript text."""
-    out: list[dict[str, str]] = []
+def anthropic_messages(messages: Any) -> list[dict[str, Any]]:
+    """Convert Anthropic turns into native assistant tool calls and tool results."""
+    out: list[dict[str, Any]] = []
     if not isinstance(messages, list):
         return out
+    tool_names: dict[str, str] = {}
+
+    def result_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return str(content) if content is not None else ""
+        parts: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_reference" and part.get("tool_name"):
+                parts.append(f"Available tool: {part['tool_name']}")
+            elif part.get("type") == "text" and part.get("text"):
+                parts.append(str(part["text"]))
+        return "\n".join(parts)
+
     for message in messages:
         if not isinstance(message, dict):
             continue
         role = str(message.get("role", "user"))
         content = message.get("content", "")
         if isinstance(content, str):
-            text = content
-        elif isinstance(content, list):
-            pieces: list[str] = []
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                kind = block.get("type")
-                if kind == "text":
-                    pieces.append(str(block.get("text", "")))
-                elif kind == "tool_use":
-                    pieces.append(f"[Assistant requested tool {block.get('name')} (id {block.get('id')}): {json.dumps(block.get('input', {}), ensure_ascii=False)}]")
-                elif kind == "tool_result":
-                    result = block.get("content", "")
-                    if isinstance(result, list):
-                        result = " ".join(str(p.get("text", "")) for p in result if isinstance(p, dict))
-                    pieces.append(f"[Tool result for {block.get('tool_use_id')}: {result}]")
-            text = "\n".join(pieces)
-        else:
-            text = str(content)
-        out.append({"role": role, "content": text})
+            out.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            out.append({"role": role, "content": str(content)})
+            continue
+
+        text_parts: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+        pending_user_text: list[str] = []
+
+        def flush_user_text() -> None:
+            if pending_user_text:
+                out.append({"role": "user", "content": "\n".join(pending_user_text)})
+                pending_user_text.clear()
+
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                value = str(block.get("text", ""))
+                if role == "user":
+                    pending_user_text.append(value)
+                else:
+                    text_parts.append(value)
+            elif kind == "tool_use" and role == "assistant":
+                tool_id = str(block.get("id", ""))
+                name = str(block.get("name", ""))
+                arguments = block.get("input", {})
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                if tool_id and name:
+                    tool_names[tool_id] = name
+                tool_calls.append({
+                    "id": tool_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                })
+            elif kind == "tool_result" and role == "user":
+                flush_user_text()
+                tool_id = str(block.get("tool_use_id", ""))
+                result = result_text(block.get("content", ""))
+                if block.get("is_error"):
+                    result = "Tool execution failed: " + result
+                tool_message: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": tool_id,
+                    "content": result,
+                }
+                if tool_names.get(tool_id):
+                    tool_message["name"] = tool_names[tool_id]
+                out.append(tool_message)
+
+        if role == "user":
+            flush_user_text()
+        elif text_parts or tool_calls:
+            assistant_message: dict[str, Any] = {
+                "role": role,
+                "content": "\n".join(text_parts),
+            }
+            if tool_calls:
+                assistant_message["tool_calls"] = tool_calls
+            out.append(assistant_message)
     return out
 
 

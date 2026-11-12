@@ -18,6 +18,51 @@ def test_parse_tagged_tool_call_and_leave_surrounding_text():
     assert calls[0]["arguments"] == {"path": "a"}
 
 
+def test_parse_multiple_unclosed_escaped_tool_call_tags():
+    tools = [{
+        "name": "Bash",
+        "input_schema": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}, "description": {"type": "string"}},
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    }]
+    raw = r'\<tool_call>{"name":"Bash","arguments":{"command":"ls -la /tmp","description":"List root"}} \<tool_call>{"name":"Bash","arguments":{"command":"echo \"hello\"","description":"Say hello"}}'
+
+    text, calls = parse_tool_output(raw, tools)
+
+    assert text == ""
+    assert [call["arguments"] for call in calls] == [
+        {"command": "ls -la /tmp", "description": "List root"},
+        {"command": 'echo "hello"', "description": "Say hello"},
+    ]
+
+
+def test_parse_qwen_native_template_tool_call_wrapper():
+    tools = [{
+        "name": "ToolSearch",
+        "input_schema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    }]
+    raw = """<tool_call>
+<function=ToolSearch>
+<parameter=query>
+select:Read,Bash,Agent
+</parameter>
+</function>
+</tool_call>"""
+
+    text, calls = parse_tool_output(raw, tools)
+
+    assert text == ""
+    assert calls[0]["name"] == "ToolSearch"
+    assert calls[0]["arguments"] == {"query": "select:Read,Bash,Agent"}
+
+
 def test_parse_common_model_tool_call_formats():
     tools = [{"name": "run", "input_schema": {"type": "object"}}]
     _, mistral_calls = parse_tool_output('[TOOL_CALLS] [{"name":"run","arguments":{"cmd":"pwd"}}]', tools)
@@ -50,6 +95,67 @@ def test_normalize_tool_schemas_and_replay_tool_results():
     r_messages = responses_messages([{"type": "function_call_output", "call_id": "c1", "output": "file data"}])
     assert "file data" in a_messages[0]["content"]
     assert "file data" in r_messages[0]["content"]
+
+
+def test_anthropic_tool_search_references_are_preserved_in_replayed_result():
+    messages = anthropic_messages([{
+        "role": "user",
+        "content": [{
+            "type": "tool_result",
+            "tool_use_id": "toolu_search",
+            "content": [
+                {"type": "tool_reference", "tool_name": "Read"},
+                {"type": "tool_reference", "tool_name": "Agent"},
+                {"type": "tool_reference", "tool_name": "ListAgents"},
+                {"type": "tool_reference", "tool_name": "Bash"},
+            ],
+        }],
+    }])
+
+    assert "Read" in messages[0]["content"]
+    assert "Agent" in messages[0]["content"]
+    assert "ListAgents" in messages[0]["content"]
+    assert "Bash" in messages[0]["content"]
+
+
+def test_anthropic_tool_turn_replay_preserves_native_call_and_result_roles():
+    messages = anthropic_messages([
+        {
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_read",
+                "name": "Read",
+                "input": {"file_path": "README.md"},
+            }],
+        },
+        {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_read",
+                "content": [{"type": "text", "text": "Project overview"}],
+            }],
+        },
+    ])
+
+    assert messages == [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "toolu_read",
+                "type": "function",
+                "function": {"name": "Read", "arguments": {"file_path": "README.md"}},
+            }],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "toolu_read",
+            "name": "Read",
+            "content": "Project overview",
+        },
+    ]
 
 
 def test_tool_call_defaults_and_toolsearch_fallback():

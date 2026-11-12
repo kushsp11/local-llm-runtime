@@ -33,11 +33,59 @@ class OpenAIHTTPRequestHandler(
 
     MAX_REQUEST_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MB limit
 
-    def _ensure_model_loaded(self) -> bool:
-        """Ensure a model is loaded in memory, auto-loading the configured model if idle."""
+    def _ensure_model_loaded(self, requested_model: Any = None) -> bool:
+        """Load a requested catalog model, or auto-load the configured model."""
+        from pathlib import Path
+        from llmrt.server.model_discovery import discover_local_models
+
+        requested = str(requested_model).strip() if requested_model is not None else ""
+        if requested:
+            matches = [
+                model for model in discover_local_models()
+                if model.get("is_supported") and requested in (model.get("id"), model.get("name"), model.get("repo_id"))
+            ]
+            paths = {str(Path(model["path"]).resolve()) for model in matches}
+            current_path = str(Path(self.engine.model_name).resolve()) if self.engine.model_name else None
+            if current_path and requested in (Path(current_path).name, current_path):
+                return self.engine.model is not None or self._ensure_model_loaded()
+            if not paths:
+                self._send_json_error(404, f"Unknown or unsupported model '{requested}'. See GET /v1/models.")
+                return False
+            if len(paths) != 1:
+                self._send_json_error(400, f"Model id '{requested}' is ambiguous; use a unique model id.")
+                return False
+            model_path = next(iter(paths))
+            if self.engine.model is not None and current_path == model_path:
+                return True
+            import dataclasses
+            resolved = self.engine.settings_manager.resolve_settings_for_model(model_path)
+            config = dataclasses.replace(
+                self.engine.config,
+                model_path=model_path,
+                device_capacity_bytes=int(resolved.budget_gb * 1024**3),
+                kv_budget_bytes=int(resolved.kv_budget_mb * 1024**2) if resolved.kv_budget_mb > 0 else None,
+                execution_mode=resolved.execution_mode,
+                quantize_weights=resolved.quantize_weights,
+                quant_bits=resolved.quant_bits,
+                quant_group_size=resolved.quant_group_size,
+                speculative=resolved.speculative,
+                speculative_k=resolved.speculative_k,
+                repetition_penalty=resolved.repetition_penalty,
+                lazy_load=False,
+            )
+            try:
+                self.engine.switch_model(config)
+                self.engine.pin_model = resolved.pin_model
+                self.engine.idle_ttl_minutes = resolved.idle_ttl_minutes
+                self.engine.record_activity()
+                return True
+            except Exception as e:
+                logger.error("Failed to load requested model %s: %s", model_path, e)
+                self._send_json_error(500, f"Failed to load requested model: {e}")
+                return False
+
         if self.engine.model is not None:
             return True
-        from pathlib import Path
 
         model_path = self.engine.config.model_path or self.engine.model_name
         if model_path and Path(model_path).exists():
@@ -231,17 +279,23 @@ class OpenAIHTTPRequestHandler(
                 return
 
         if parsed_path == "/v1/chat/completions":
-            self._handle_chat_completions()
+            with self.engine.request_lock:
+                self._handle_chat_completions()
         elif parsed_path == "/v1/completions":
-            self._handle_completions()
+            with self.engine.request_lock:
+                self._handle_completions()
         elif parsed_path in ("/v1/messages", "/messages"):
-            self._handle_anthropic_messages()
+            with self.engine.request_lock:
+                self._handle_anthropic_messages()
         elif parsed_path in ("/v1/responses", "/responses"):
-            self._handle_codex_responses()
+            with self.engine.request_lock:
+                self._handle_codex_responses()
         elif parsed_path == "/api/models/load":
-            self._handle_api_load_model()
+            with self.engine.request_lock:
+                self._handle_api_load_model()
         elif parsed_path == "/api/models/unload":
-            self._handle_api_unload_model()
+            with self.engine.request_lock:
+                self._handle_api_unload_model()
         elif parsed_path == "/api/benchmark/run":
             self._handle_api_benchmark_run()
         elif parsed_path == "/api/hf/download":
@@ -251,7 +305,8 @@ class OpenAIHTTPRequestHandler(
         elif parsed_path == "/api/settings":
             self._handle_api_settings_post()
         elif parsed_path == "/api/profiles/switch":
-            self._handle_api_profiles_switch()
+            with self.engine.request_lock:
+                self._handle_api_profiles_switch()
         elif parsed_path == "/api/profiles/save":
             self._handle_api_profiles_save()
         elif parsed_path == "/api/integrations/check":
