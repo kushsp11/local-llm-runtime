@@ -17,6 +17,9 @@ class ServerConfig:
     quantize_weights: bool = False
     quant_bits: int = 4
     quant_group_size: int = 64
+    quantize_kv: bool = False
+    kv_quant_bits: int = 8
+    kv_quant_group_size: int = 32
     speculative: bool = False
     speculative_k: int = 4
     api_key: str | None = None

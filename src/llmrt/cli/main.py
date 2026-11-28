@@ -151,6 +151,8 @@ def main() -> None:
     gen_cmd.add_argument("--mode", choices=["adaptive", "pipelined", "segmented"], default="adaptive", help="Execution mode")
     gen_cmd.add_argument("--quantize", action="store_true", help="Enable group-wise INT4 weight quantization")
     gen_cmd.add_argument("--quant-bits", type=int, choices=[4, 8], default=4, help="Quantization bit precision")
+    gen_cmd.add_argument("--quantize-kv", action="store_true", help="Enable group-wise KV cache quantization (INT8/INT4)")
+    gen_cmd.add_argument("--kv-bits", type=int, choices=[4, 8], default=8, help="KV cache quantization bit precision")
     gen_cmd.add_argument("--speculative", action="store_true", help="Enable speculative decoding acceleration")
     gen_cmd.add_argument("--speculative-k", type=int, default=4, help="Number of speculative candidate tokens")
     gen_cmd.add_argument("--infinite-stream", action="store_true", help="Enable StreamingLLM attention sinks for infinite token generation")
@@ -167,6 +169,8 @@ def main() -> None:
     chat_cmd.add_argument("--mode", choices=["adaptive", "pipelined", "segmented"], default="adaptive", help="Execution mode")
     chat_cmd.add_argument("--quantize", action="store_true", help="Enable group-wise INT4 weight quantization")
     chat_cmd.add_argument("--quant-bits", type=int, choices=[4, 8], default=4, help="Quantization bit precision")
+    chat_cmd.add_argument("--quantize-kv", action="store_true", help="Enable group-wise KV cache quantization (INT8/INT4)")
+    chat_cmd.add_argument("--kv-bits", type=int, choices=[4, 8], default=8, help="KV cache quantization bit precision")
     chat_cmd.add_argument("--speculative", action="store_true", help="Enable speculative decoding acceleration")
     chat_cmd.add_argument("--speculative-k", type=int, default=4, help="Number of speculative candidate tokens")
     chat_cmd.add_argument("--infinite-stream", action="store_true", help="Enable StreamingLLM attention sinks for infinite multi-turn chat")
@@ -183,6 +187,8 @@ def main() -> None:
     serve_cmd.add_argument("--mode", choices=["adaptive", "pipelined", "segmented"], default="adaptive", help="Execution mode")
     serve_cmd.add_argument("--quantize", action="store_true", help="Enable group-wise INT4 weight quantization")
     serve_cmd.add_argument("--quant-bits", type=int, choices=[4, 8], default=4, help="Quantization bit precision")
+    serve_cmd.add_argument("--quantize-kv", action="store_true", help="Enable group-wise KV cache quantization (INT8/INT4)")
+    serve_cmd.add_argument("--kv-bits", type=int, choices=[4, 8], default=8, help="KV cache quantization bit precision")
     serve_cmd.add_argument("--speculative", action="store_true", help="Enable speculative decoding acceleration")
     serve_cmd.add_argument("--speculative-k", type=int, default=4, help="Number of speculative candidate tokens")
     serve_cmd.add_argument("--infinite-stream", action="store_true", default=True, help="Enable StreamingLLM attention sinks")
@@ -202,6 +208,8 @@ def main() -> None:
     ui_cmd.add_argument("--mode", choices=["adaptive", "pipelined", "segmented"], default="adaptive", help="Execution mode")
     ui_cmd.add_argument("--quantize", action="store_true", help="Enable group-wise INT4 weight quantization")
     ui_cmd.add_argument("--quant-bits", type=int, choices=[4, 8], default=4, help="Quantization bit precision")
+    ui_cmd.add_argument("--quantize-kv", action="store_true", help="Enable group-wise KV cache quantization (INT8/INT4)")
+    ui_cmd.add_argument("--kv-bits", type=int, choices=[4, 8], default=8, help="KV cache quantization bit precision")
     ui_cmd.add_argument("--speculative", action="store_true", help="Enable speculative decoding acceleration")
     ui_cmd.add_argument("--speculative-k", type=int, default=4, help="Number of speculative candidate tokens")
     ui_cmd.add_argument("--infinite-stream", action="store_true", default=True, help="Enable StreamingLLM attention sinks")
@@ -306,6 +314,8 @@ def main() -> None:
             prefetch_lookahead=1,
             quantize_weights=args.quantize,
             quant_bits=args.quant_bits,
+            quantize_kv=getattr(args, "quantize_kv", False),
+            kv_quant_bits=getattr(args, "kv_bits", 8),
             enable_attention_sink=args.infinite_stream,
             sink_tokens=args.sink_tokens,
             sliding_window_size=args.window_size,
@@ -378,6 +388,8 @@ def main() -> None:
             prefetch_lookahead=1,
             quantize_weights=args.quantize,
             quant_bits=args.quant_bits,
+            quantize_kv=getattr(args, "quantize_kv", False),
+            kv_quant_bits=getattr(args, "kv_bits", 8),
             enable_attention_sink=args.infinite_stream,
             sink_tokens=args.sink_tokens,
             sliding_window_size=args.window_size,
@@ -450,6 +462,8 @@ def main() -> None:
             execution_mode=args.mode,
             quantize_weights=args.quantize,
             quant_bits=args.quant_bits,
+            quantize_kv=getattr(args, "quantize_kv", False),
+            kv_quant_bits=getattr(args, "kv_bits", 8),
             speculative=args.speculative,
             speculative_k=args.speculative_k,
             enable_attention_sink=args.infinite_stream,

@@ -142,12 +142,36 @@ class KVBlock:
     def touch(self) -> None:
         self.last_access_time = time.monotonic()
 
+    def quantize(self, bits: int = 8, group_size: int = 32) -> None:
+        """Quantize resident device tensors to reduce KV memory."""
+        if self.k_device is not None:
+            from llmrt.models.quantization import quantize_array, QuantizedWeight
+            if not isinstance(self.k_device, QuantizedWeight):
+                try:
+                    import mlx.core as mx
+                    if isinstance(self.k_device, mx.array):
+                        effective_group_size = min(group_size, self.head_dim)
+                        self.k_device = quantize_array(self.k_device, group_size=effective_group_size, bits=bits)
+                        self.v_device = quantize_array(self.v_device, group_size=effective_group_size, bits=bits)
+                except ImportError:
+                    pass
+
+    def dequantize(self) -> None:
+        """Dequantize resident device tensors back to floating point."""
+        if self.k_device is not None:
+            from llmrt.models.quantization import dequantize_weight, QuantizedWeight
+            if isinstance(self.k_device, QuantizedWeight):
+                self.k_device = dequantize_weight(self.k_device)
+                self.v_device = dequantize_weight(self.v_device)
+
     def evict_to_host(self) -> int:
         """Evict device tensors to host RAM bytes. Returns freed device bytes."""
         if self.residency_state != KVResidencyState.DEVICE:
             return 0
 
         freed = self.size_bytes
+        if self.k_device is not None:
+            self.dequantize()
         if self.k_device is not None and hasattr(self.k_device, "nbytes"):
             import mlx.core as mx
             mx.eval(self.k_device)
@@ -365,6 +389,28 @@ class KVBlock:
     def touch(self) -> None:
         self.last_access_time = time.monotonic()
 
+    def quantize(self, bits: int = 8, group_size: int = 32) -> None:
+        """Quantize resident device tensors to reduce KV memory."""
+        if self.k_device is not None:
+            from llmrt.models.quantization import quantize_array, QuantizedWeight
+            if not isinstance(self.k_device, QuantizedWeight):
+                try:
+                    import mlx.core as mx
+                    if isinstance(self.k_device, mx.array):
+                        effective_group_size = min(group_size, self.head_dim)
+                        self.k_device = quantize_array(self.k_device, group_size=effective_group_size, bits=bits)
+                        self.v_device = quantize_array(self.v_device, group_size=effective_group_size, bits=bits)
+                except ImportError:
+                    pass
+
+    def dequantize(self) -> None:
+        """Dequantize resident device tensors back to floating point."""
+        if self.k_device is not None:
+            from llmrt.models.quantization import dequantize_weight, QuantizedWeight
+            if isinstance(self.k_device, QuantizedWeight):
+                self.k_device = dequantize_weight(self.k_device)
+                self.v_device = dequantize_weight(self.v_device)
+
     def transition_state(self, to_state: KVResidencyState) -> None:
         """Enforce deterministic valid state transitions."""
         from_state = self.residency_state
@@ -387,6 +433,8 @@ class KVBlock:
             return 0
 
         freed = self.size_bytes
+        if self.k_device is not None:
+            self.dequantize()
         if self.k_device is not None and hasattr(self.k_device, "nbytes"):
             import mlx.core as mx
             mx.eval(self.k_device)

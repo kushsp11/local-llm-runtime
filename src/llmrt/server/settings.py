@@ -30,6 +30,9 @@ class ModelSettings:
     quantize_weights: bool = False
     quant_bits: int = 4
     quant_group_size: int = 64
+    quantize_kv: bool = False
+    kv_quant_bits: int = 8
+    kv_quant_group_size: int = 32
     speculative: bool = False
     speculative_k: int = 4
     repetition_penalty: float = 1.15
@@ -59,6 +62,12 @@ class ModelSettings:
             filtered["idle_ttl_minutes"] = int(filtered["idle_ttl_minutes"])
         if "quantize_weights" in filtered:
             filtered["quantize_weights"] = bool(filtered["quantize_weights"])
+        if "quantize_kv" in filtered:
+            filtered["quantize_kv"] = bool(filtered["quantize_kv"])
+        if "kv_quant_bits" in filtered:
+            filtered["kv_quant_bits"] = int(filtered["kv_quant_bits"])
+        if "kv_quant_group_size" in filtered:
+            filtered["kv_quant_group_size"] = int(filtered["kv_quant_group_size"])
         if "speculative" in filtered:
             filtered["speculative"] = bool(filtered["speculative"])
         if "pin_model" in filtered:
@@ -122,6 +131,8 @@ def get_builtin_profiles() -> dict[str, SettingsProfile]:
                 quantize_weights=True,
                 quant_bits=4,
                 quant_group_size=64,
+                quantize_kv=True,
+                kv_quant_bits=8,
                 speculative=False,
                 speculative_k=4,
                 repetition_penalty=1.15,

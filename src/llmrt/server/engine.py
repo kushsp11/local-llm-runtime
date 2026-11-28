@@ -71,6 +71,8 @@ class LLMRTEngine:
                     config.model_path,
                     device_capacity_bytes=config.device_capacity_bytes,
                     kv_budget_bytes=config.kv_budget_bytes,
+                    quantize_kv=getattr(config, "quantize_kv", False),
+                    kv_quant_bits=getattr(config, "kv_quant_bits", 8),
                 )
             else:
                 self.model = CausalLM.from_pretrained(
@@ -87,6 +89,9 @@ class LLMRTEngine:
                     enable_attention_sink=config.enable_attention_sink,
                     sink_tokens=config.sink_tokens,
                     sliding_window_size=config.sliding_window_size,
+                    quantize_kv=getattr(config, "quantize_kv", False),
+                    kv_quant_bits=getattr(config, "kv_quant_bits", 8),
+                    kv_quant_group_size=getattr(config, "kv_quant_group_size", 32),
                 )
 
     @staticmethod
@@ -250,6 +255,8 @@ class LLMRTEngine:
                         new_config.model_path,
                         device_capacity_bytes=new_config.device_capacity_bytes,
                         kv_budget_bytes=new_config.kv_budget_bytes,
+                        quantize_kv=getattr(new_config, "quantize_kv", False),
+                        kv_quant_bits=getattr(new_config, "kv_quant_bits", 8),
                     )
                 else:
                     new_model = CausalLM.from_pretrained(
@@ -266,6 +273,9 @@ class LLMRTEngine:
                         enable_attention_sink=new_config.enable_attention_sink,
                         sink_tokens=new_config.sink_tokens,
                         sliding_window_size=new_config.sliding_window_size,
+                        quantize_kv=getattr(new_config, "quantize_kv", False),
+                        kv_quant_bits=getattr(new_config, "kv_quant_bits", 8),
+                        kv_quant_group_size=getattr(new_config, "kv_quant_group_size", 32),
                     )
                 self.model = new_model
                 self.config = new_config
@@ -283,6 +293,8 @@ class LLMRTEngine:
                                 old_config.model_path,
                                 device_capacity_bytes=old_config.device_capacity_bytes,
                                 kv_budget_bytes=old_config.kv_budget_bytes,
+                                quantize_kv=getattr(old_config, "quantize_kv", False),
+                                kv_quant_bits=getattr(old_config, "kv_quant_bits", 8),
                             )
                         else:
                             self.model = CausalLM.from_pretrained(
@@ -299,6 +311,9 @@ class LLMRTEngine:
                                 enable_attention_sink=old_config.enable_attention_sink,
                                 sink_tokens=old_config.sink_tokens,
                                 sliding_window_size=old_config.sliding_window_size,
+                                quantize_kv=getattr(old_config, "quantize_kv", False),
+                                kv_quant_bits=getattr(old_config, "kv_quant_bits", 8),
+                                kv_quant_group_size=getattr(old_config, "kv_quant_group_size", 32),
                             )
                         self.config = old_config
                         self.model_name = old_name

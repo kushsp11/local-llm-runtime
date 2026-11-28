@@ -46,6 +46,9 @@ class ManagementRoutesMixin:
                 "quantize_weights": self.engine.config.quantize_weights,
                 "quant_bits": self.engine.config.quant_bits,
                 "quant_group_size": self.engine.config.quant_group_size,
+                "quantize_kv": getattr(self.engine.config, "quantize_kv", False),
+                "kv_quant_bits": getattr(self.engine.config, "kv_quant_bits", 8),
+                "kv_quant_group_size": getattr(self.engine.config, "kv_quant_group_size", 32),
                 "speculative": self.engine.config.speculative,
                 "speculative_k": self.engine.config.speculative_k,
                 "repetition_penalty": self.engine.config.repetition_penalty,
@@ -122,6 +125,14 @@ class ManagementRoutesMixin:
             if quant_group_size not in (32, 64, 128):
                 self._send_json_error(400, "quant_group_size must be 32, 64, or 128")
                 return
+            kv_quant_bits = int(body.get("kv_quant_bits", getattr(resolved, "kv_quant_bits", 8)))
+            if kv_quant_bits not in (4, 8):
+                self._send_json_error(400, "kv_quant_bits must be either 4 or 8")
+                return
+            kv_quant_group_size = int(body.get("kv_quant_group_size", getattr(resolved, "kv_quant_group_size", 32)))
+            if kv_quant_group_size not in (32, 64, 128):
+                self._send_json_error(400, "kv_quant_group_size must be 32, 64, or 128")
+                return
             speculative_k = int(body.get("speculative_k", resolved.speculative_k))
             if speculative_k < 1 or speculative_k > 32:
                 self._send_json_error(400, "speculative_k must be between 1 and 32")
@@ -132,6 +143,7 @@ class ManagementRoutesMixin:
 
         mode = body.get("mode", body.get("execution_mode", resolved.execution_mode))
         quantize_weights = bool(body.get("quantize_weights", resolved.quantize_weights))
+        quantize_kv = bool(body.get("quantize_kv", getattr(resolved, "quantize_kv", False)))
         speculative = bool(body.get("speculative", resolved.speculative))
         pin_model = bool(body.get("pin_model", resolved.pin_model))
         save_settings = bool(body.get("save_settings", True))
@@ -145,6 +157,9 @@ class ManagementRoutesMixin:
             quantize_weights=quantize_weights,
             quant_bits=quant_bits,
             quant_group_size=quant_group_size,
+            quantize_kv=quantize_kv,
+            kv_quant_bits=kv_quant_bits,
+            kv_quant_group_size=kv_quant_group_size,
             speculative=speculative,
             speculative_k=speculative_k,
             repetition_penalty=rep_pen,
@@ -167,6 +182,9 @@ class ManagementRoutesMixin:
                         "quantize_weights": quantize_weights,
                         "quant_bits": quant_bits,
                         "quant_group_size": quant_group_size,
+                        "quantize_kv": quantize_kv,
+                        "kv_quant_bits": kv_quant_bits,
+                        "kv_quant_group_size": kv_quant_group_size,
                         "speculative": speculative,
                         "speculative_k": speculative_k,
                         "repetition_penalty": rep_pen,
@@ -188,6 +206,9 @@ class ManagementRoutesMixin:
                     "quantize_weights": quantize_weights,
                     "quant_bits": quant_bits,
                     "quant_group_size": quant_group_size,
+                    "quantize_kv": quantize_kv,
+                    "kv_quant_bits": kv_quant_bits,
+                    "kv_quant_group_size": kv_quant_group_size,
                     "speculative": speculative,
                     "speculative_k": speculative_k,
                     "repetition_penalty": rep_pen,
@@ -273,6 +294,9 @@ class ManagementRoutesMixin:
                 "quantize_weights": self.engine.config.quantize_weights,
                 "quant_bits": self.engine.config.quant_bits,
                 "quant_group_size": self.engine.config.quant_group_size,
+                "quantize_kv": getattr(self.engine.config, "quantize_kv", False),
+                "kv_quant_bits": getattr(self.engine.config, "kv_quant_bits", 8),
+                "kv_quant_group_size": getattr(self.engine.config, "kv_quant_group_size", 32),
                 "speculative": self.engine.config.speculative,
                 "speculative_k": self.engine.config.speculative_k,
                 "repetition_penalty": self.engine.config.repetition_penalty,
@@ -295,6 +319,9 @@ class ManagementRoutesMixin:
             "quantize_weights": self.engine.config.quantize_weights,
             "quant_bits": self.engine.config.quant_bits,
             "quant_group_size": self.engine.config.quant_group_size,
+            "quantize_kv": getattr(self.engine.config, "quantize_kv", False),
+            "kv_quant_bits": getattr(self.engine.config, "kv_quant_bits", 8),
+            "kv_quant_group_size": getattr(self.engine.config, "kv_quant_group_size", 32),
             "speculative": self.engine.config.speculative,
             "speculative_k": self.engine.config.speculative_k,
             "repetition_penalty": self.engine.config.repetition_penalty,

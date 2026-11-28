@@ -23,12 +23,16 @@ class MLXModelAdapter:
         tokenizer: Any = None,
         device_capacity_bytes: int = 0,
         kv_budget_bytes: int | None = None,
+        quantize_kv: bool = False,
+        kv_quant_bits: int = 8,
     ):
         self.model_path = str(model_path)
         self.multi_layer_decoder = None
         self.total_generated_tokens = 0
         self.device_capacity_bytes = int(device_capacity_bytes or 0)
         self.kv_budget_bytes = int(kv_budget_bytes) if kv_budget_bytes else None
+        self.quantize_kv = quantize_kv
+        self.kv_quant_bits = kv_quant_bits
 
         # Apply device memory budget via MLX runtime
         if self.device_capacity_bytes > 0:
@@ -120,8 +124,9 @@ class MLXModelAdapter:
                 )
             else:
                 kv_layers = n_layers
-            # Key + value, stored as 16-bit cache entries.
-            self._bytes_per_kv_token = 2 * kv_layers * n_kv_heads * head_dim * 2
+            # Key + value, stored as 16-bit cache entries (or scaled if quantized).
+            bytes_per_elem = (self.kv_quant_bits / 8.0) if self.quantize_kv else 2.0
+            self._bytes_per_kv_token = int(2 * kv_layers * n_kv_heads * head_dim * bytes_per_elem)
         except Exception:
             pass
 

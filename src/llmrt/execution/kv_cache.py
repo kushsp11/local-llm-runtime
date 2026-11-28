@@ -73,6 +73,9 @@ class KVCache:
         enable_attention_sink: bool = False,
         sink_tokens: int = 4,
         sliding_window_size: int | None = None,
+        quantize_kv: bool = False,
+        kv_quant_bits: int = 8,
+        kv_quant_group_size: int = 32,
     ) -> None:
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
@@ -84,6 +87,9 @@ class KVCache:
         self.enable_attention_sink = enable_attention_sink
         self.sink_tokens = sink_tokens
         self.sliding_window_size = sliding_window_size
+        self.quantize_kv = quantize_kv
+        self.kv_quant_bits = kv_quant_bits
+        self.kv_quant_group_size = min(kv_quant_group_size, head_dim)
         self.total_tokens_seen: int = 0
         self.tokens_evicted: int = 0
 
@@ -176,8 +182,15 @@ class KVCache:
 
             # 2. Gather device tensors from all blocks
             import mlx.core as mx
-            k_parts = [b.k_device for b in self._blocks if b.k_device is not None]
-            v_parts = [b.v_device for b in self._blocks if b.v_device is not None]
+            from llmrt.models.quantization import QuantizedWeight, dequantize_weight
+            k_parts = [
+                (dequantize_weight(b.k_device) if isinstance(b.k_device, QuantizedWeight) else b.k_device)
+                for b in self._blocks if b.k_device is not None
+            ]
+            v_parts = [
+                (dequantize_weight(b.v_device) if isinstance(b.v_device, QuantizedWeight) else b.v_device)
+                for b in self._blocks if b.v_device is not None
+            ]
             if len(k_parts) == 1:
                 return k_parts[0], v_parts[0]
             k_full = mx.concatenate(k_parts, axis=1)
@@ -185,6 +198,13 @@ class KVCache:
             mx.eval(k_full)
             mx.eval(v_full)
             return k_full, v_full
+
+        if self._k is not None:
+            from llmrt.models.quantization import QuantizedWeight, dequantize_weight
+            if isinstance(self._k, QuantizedWeight):
+                k_dec = dequantize_weight(self._k)
+                v_dec = dequantize_weight(self._v)
+                return k_dec, v_dec
 
         return self._k, self._v
 
@@ -224,12 +244,15 @@ class KVCache:
                     prev_tokens = b.token_count
                     b.token_count = keep_cnt
                     if b.k_device is not None:
+                        b.dequantize()
                         try:
                             import mlx.core as mx
                             if isinstance(b.k_device, mx.array):
                                 b.k_device = b.k_device[:, :keep_cnt, :]
                                 b.v_device = b.v_device[:, :keep_cnt, :]
                                 mx.eval(b.k_device, b.v_device)
+                                if self.quantize_kv:
+                                    b.quantize(bits=self.kv_quant_bits, group_size=self.kv_quant_group_size)
                                 if b.k_host is not None and b.k_host != b"cpu_list":
                                     b.k_host = bytes(memoryview(b.k_device))
                                     b.v_host = bytes(memoryview(b.v_device))
@@ -272,21 +295,30 @@ class KVCache:
             self._seq_len = sum(b.token_count for b in self._blocks)
 
         if self._k is not None:
-            try:
+            from llmrt.models.quantization import QuantizedWeight, dequantize_weight, quantize_array
+            if isinstance(self._k, QuantizedWeight):
+                k_dec = dequantize_weight(self._k)[:, :target_len, :]
+                v_dec = dequantize_weight(self._v)[:, :target_len, :]
                 import mlx.core as mx
-                if isinstance(self._k, mx.array):
-                    self._k = self._k[:, :target_len, :]
-                    self._v = self._v[:, :target_len, :]
-                    mx.eval(self._k, self._v)
-                elif isinstance(self._k, list):
-                    for h in range(self.num_kv_heads):
-                        self._k[h] = self._k[h][:target_len]
-                        self._v[h] = self._v[h][:target_len]
-            except ImportError:
-                if isinstance(self._k, list):
-                    for h in range(self.num_kv_heads):
-                        self._k[h] = self._k[h][:target_len]
-                        self._v[h] = self._v[h][:target_len]
+                mx.eval(k_dec, v_dec)
+                self._k = quantize_array(k_dec, group_size=self.kv_quant_group_size, bits=self.kv_quant_bits)
+                self._v = quantize_array(v_dec, group_size=self.kv_quant_group_size, bits=self.kv_quant_bits)
+            else:
+                try:
+                    import mlx.core as mx
+                    if isinstance(self._k, mx.array):
+                        self._k = self._k[:, :target_len, :]
+                        self._v = self._v[:, :target_len, :]
+                        mx.eval(self._k, self._v)
+                    elif isinstance(self._k, list):
+                        for h in range(self.num_kv_heads):
+                            self._k[h] = self._k[h][:target_len]
+                            self._v[h] = self._v[h][:target_len]
+                except ImportError:
+                    if isinstance(self._k, list):
+                        for h in range(self.num_kv_heads):
+                            self._k[h] = self._k[h][:target_len]
+                            self._v[h] = self._v[h][:target_len]
 
             self._seq_len = target_len
 
@@ -339,17 +371,27 @@ class KVCache:
             excess = (self._seq_len + new_tokens) - max_capacity
             self.tokens_evicted += excess
             if self._k is not None:
+                from llmrt.models.quantization import QuantizedWeight, dequantize_weight
+                k_dec = dequantize_weight(self._k) if isinstance(self._k, QuantizedWeight) else self._k
+                v_dec = dequantize_weight(self._v) if isinstance(self._v, QuantizedWeight) else self._v
                 keep_window = max_capacity - self.sink_tokens - new_tokens
                 if keep_window > 0:
-                    k_sink = self._k[:, :self.sink_tokens, :]
-                    v_sink = self._v[:, :self.sink_tokens, :]
-                    k_win = self._k[:, -keep_window:, :]
-                    v_win = self._v[:, -keep_window:, :]
-                    self._k = mx.concatenate([k_sink, k_win], axis=1)
-                    self._v = mx.concatenate([v_sink, v_win], axis=1)
+                    k_sink = k_dec[:, :self.sink_tokens, :]
+                    v_sink = v_dec[:, :self.sink_tokens, :]
+                    k_win = k_dec[:, -keep_window:, :]
+                    v_win = v_dec[:, -keep_window:, :]
+                    k_trimmed = mx.concatenate([k_sink, k_win], axis=1)
+                    v_trimmed = mx.concatenate([v_sink, v_win], axis=1)
                 else:
-                    self._k = self._k[:, :self.sink_tokens, :]
-                    self._v = self._v[:, :self.sink_tokens, :]
+                    k_trimmed = k_dec[:, :self.sink_tokens, :]
+                    v_trimmed = v_dec[:, :self.sink_tokens, :]
+                if self.quantize_kv:
+                    from llmrt.models.quantization import quantize_array
+                    self._k = quantize_array(k_trimmed, group_size=self.kv_quant_group_size, bits=self.kv_quant_bits)
+                    self._v = quantize_array(v_trimmed, group_size=self.kv_quant_group_size, bits=self.kv_quant_bits)
+                else:
+                    self._k = k_trimmed
+                    self._v = v_trimmed
                 self._seq_len = self._k.shape[1]
 
         if self.residency_manager is not None:
@@ -367,14 +409,28 @@ class KVCache:
             self._seq_len = sum(b.token_count for b in self._blocks)
         else:
             # Unmanaged mode: simple concat
+            from llmrt.models.quantization import quantize_array, dequantize_weight, QuantizedWeight
             if self._k is None:
-                self._k = k_new
-                self._v = v_new
+                if self.quantize_kv:
+                    self._k = quantize_array(k_new, group_size=self.kv_quant_group_size, bits=self.kv_quant_bits)
+                    self._v = quantize_array(v_new, group_size=self.kv_quant_group_size, bits=self.kv_quant_bits)
+                else:
+                    self._k = k_new
+                    self._v = v_new
             else:
-                self._k = mx.concatenate([self._k, k_new], axis=1)
-                self._v = mx.concatenate([self._v, v_new], axis=1)
-                mx.eval(self._k)
-                mx.eval(self._v)
+                if self.quantize_kv:
+                    k_curr = dequantize_weight(self._k) if isinstance(self._k, QuantizedWeight) else self._k
+                    v_curr = dequantize_weight(self._v) if isinstance(self._v, QuantizedWeight) else self._v
+                    k_merged = mx.concatenate([k_curr, k_new], axis=1)
+                    v_merged = mx.concatenate([v_curr, v_new], axis=1)
+                    mx.eval(k_merged, v_merged)
+                    self._k = quantize_array(k_merged, group_size=self.kv_quant_group_size, bits=self.kv_quant_bits)
+                    self._v = quantize_array(v_merged, group_size=self.kv_quant_group_size, bits=self.kv_quant_bits)
+                else:
+                    self._k = mx.concatenate([self._k, k_new], axis=1)
+                    self._v = mx.concatenate([self._v, v_new], axis=1)
+                    mx.eval(self._k)
+                    mx.eval(self._v)
             self._seq_len = self._k.shape[1]
 
         self._using_mlx = True
@@ -430,6 +486,7 @@ class KVCache:
                 block.k_device = k_slice
                 block.v_device = v_slice
             else:
+                block.dequantize()
                 block.k_device = mx.concatenate([block.k_device, k_slice], axis=1)
                 block.v_device = mx.concatenate([block.v_device, v_slice], axis=1)
 
@@ -438,6 +495,9 @@ class KVCache:
                 mx.synchronize()
             block.token_count += chunk_tokens
             block.touch()
+
+            if self.quantize_kv and block.is_full:
+                block.quantize(bits=self.kv_quant_bits, group_size=self.kv_quant_group_size)
 
             # Account memory in manager
             added_bytes = int(k_slice.nbytes + v_slice.nbytes)

@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 logger = logging.getLogger(__name__)
@@ -237,7 +238,7 @@ class IntegrationsRoutesMixin:
             "id": req_id,
             "type": "message",
             "role": "assistant",
-            "model": self.engine.model_name,
+            "model": Path(self.engine.model_name).name if self.engine.model_name else "default",
             "content": content or [{"type": "text", "text": ""}],
             "stop_reason": "tool_use" if calls else "end_turn",
             "stop_sequence": None,
@@ -297,7 +298,7 @@ class IntegrationsRoutesMixin:
                             "type": "message",
                             "role": "assistant",
                             "content": [],
-                            "model": self.engine.model_name,
+                            "model": Path(self.engine.model_name).name if self.engine.model_name else "default",
                             "stop_reason": None,
                             "stop_sequence": None,
                             "usage": {"input_tokens": prompt_tokens, "output_tokens": 1},
@@ -376,7 +377,7 @@ class IntegrationsRoutesMixin:
                         "type": "message",
                         "role": "assistant",
                         "content": [],
-                        "model": self.engine.model_name,
+                        "model": Path(self.engine.model_name).name if self.engine.model_name else "default",
                         "stop_reason": None,
                         "stop_sequence": None,
                         "usage": {"input_tokens": prompt_tokens, "output_tokens": 1},

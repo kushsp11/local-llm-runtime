@@ -62,6 +62,9 @@ class CausalLM:
         enable_attention_sink: bool = False,
         sink_tokens: int = 4,
         sliding_window_size: int | None = None,
+        quantize_kv: bool = False,
+        kv_quant_bits: int = 8,
+        kv_quant_group_size: int = 32,
     ) -> None:
         from llmrt.execution.policy import ExecutionPolicy, BackendMode
         from llmrt.models.lifecycle import TensorLifecycleTracker, TensorLifecycleState
@@ -83,6 +86,9 @@ class CausalLM:
         self.enable_attention_sink = enable_attention_sink
         self.sink_tokens = sink_tokens
         self.sliding_window_size = sliding_window_size
+        self.quantize_kv = quantize_kv
+        self.kv_quant_bits = kv_quant_bits
+        self.kv_quant_group_size = kv_quant_group_size
         self.policy = policy or ExecutionPolicy(mode=BackendMode.RUNTIME_MLX)
         self.lifecycle_tracker = TensorLifecycleTracker()
         for t in manifest.tensors:
@@ -192,6 +198,9 @@ class CausalLM:
             enable_attention_sink=enable_attention_sink,
             sink_tokens=sink_tokens,
             sliding_window_size=sliding_window_size,
+            quantize_kv=quantize_kv,
+            kv_quant_bits=kv_quant_bits,
+            kv_quant_group_size=kv_quant_group_size,
         )
 
         # Operational counters
@@ -1299,6 +1308,9 @@ class CausalLM:
         enable_attention_sink: bool = False,
         sink_tokens: int = 4,
         sliding_window_size: int | None = None,
+        quantize_kv: bool = False,
+        kv_quant_bits: int = 8,
+        kv_quant_group_size: int = 32,
     ) -> CausalLM:
         """Construct CausalLM from a real pretrained model directory.
 
@@ -1404,4 +1416,7 @@ class CausalLM:
             enable_attention_sink=enable_attention_sink,
             sink_tokens=sink_tokens,
             sliding_window_size=sliding_window_size,
+            quantize_kv=quantize_kv,
+            kv_quant_bits=kv_quant_bits,
+            kv_quant_group_size=kv_quant_group_size,
         )

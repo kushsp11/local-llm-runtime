@@ -142,6 +142,9 @@ class IncrementalDecoder:
         enable_attention_sink: bool = False,
         sink_tokens: int = 4,
         sliding_window_size: int | None = None,
+        quantize_kv: bool = False,
+        kv_quant_bits: int = 8,
+        kv_quant_group_size: int = 32,
     ) -> None:
         self.layer_idx = layer_idx
         self.manifest = manifest
@@ -154,6 +157,9 @@ class IncrementalDecoder:
         self.enable_attention_sink = enable_attention_sink
         self.sink_tokens = sink_tokens
         self.sliding_window_size = sliding_window_size
+        self.quantize_kv = quantize_kv
+        self.kv_quant_bits = kv_quant_bits
+        self.kv_quant_group_size = kv_quant_group_size
 
         cfg = manifest.config
         cfg_heads = getattr(cfg, "num_attention_heads", None) if cfg else None
@@ -559,6 +565,9 @@ class IncrementalDecoder:
                 enable_attention_sink=self.enable_attention_sink,
                 sink_tokens=self.sink_tokens,
                 sliding_window_size=self.sliding_window_size,
+                quantize_kv=self.quantize_kv,
+                kv_quant_bits=self.kv_quant_bits,
+                kv_quant_group_size=self.kv_quant_group_size,
             )
 
         current_pos = self.kv_cache.seq_len  # absolute position of the new token
@@ -1137,6 +1146,9 @@ class IncrementalDecoder:
                 enable_attention_sink=self.enable_attention_sink,
                 sink_tokens=self.sink_tokens,
                 sliding_window_size=self.sliding_window_size,
+                quantize_kv=self.quantize_kv,
+                kv_quant_bits=self.kv_quant_bits,
+                kv_quant_group_size=self.kv_quant_group_size,
             )
 
         current_offset = self.kv_cache.seq_len  # starting offset of this chunk
