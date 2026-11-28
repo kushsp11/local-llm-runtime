@@ -145,6 +145,7 @@ class ManagementRoutesMixin:
         quantize_weights = bool(body.get("quantize_weights", resolved.quantize_weights))
         quantize_kv = bool(body.get("quantize_kv", getattr(resolved, "quantize_kv", False)))
         speculative = bool(body.get("speculative", resolved.speculative))
+        show_reasoning = bool(body.get("show_reasoning", getattr(resolved, "show_reasoning", False)))
         pin_model = bool(body.get("pin_model", resolved.pin_model))
         save_settings = bool(body.get("save_settings", True))
 
@@ -187,6 +188,7 @@ class ManagementRoutesMixin:
                         "kv_quant_group_size": kv_quant_group_size,
                         "speculative": speculative,
                         "speculative_k": speculative_k,
+                        "show_reasoning": show_reasoning,
                         "repetition_penalty": rep_pen,
                         "pin_model": pin_model,
                         "idle_ttl_minutes": idle_ttl_minutes,
@@ -211,6 +213,7 @@ class ManagementRoutesMixin:
                     "kv_quant_group_size": kv_quant_group_size,
                     "speculative": speculative,
                     "speculative_k": speculative_k,
+                    "show_reasoning": show_reasoning,
                     "repetition_penalty": rep_pen,
                     "pin_model": pin_model,
                     "idle_ttl_minutes": idle_ttl_minutes,
