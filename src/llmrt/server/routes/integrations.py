@@ -49,6 +49,14 @@ class IntegrationsRoutesMixin:
         top_k = int(body["top_k"]) if "top_k" in body else None
         tools = normalize_tools(body.get("tools"), "anthropic")
         tool_choice = body.get("tool_choice")
+        if tools and messages and messages[-1].get("role") == "user":
+            last_text = str(messages[-1].get("content", "")).strip().lower().rstrip(".!")
+            if last_text in {"yes", "continue", "go ahead", "ok", "proceed", "resume"}:
+                messages[-1]["content"] = (
+                    f"{messages[-1]['content']}\n\n"
+                    "[System Reminder: Emit one valid JSON object per <tool_call>...</tool_call> tag "
+                    "and include all required arguments such as 'file_path'.]"
+                )
 
         include_reasoning = bool(
             getattr(self, "settings_manager", None)
