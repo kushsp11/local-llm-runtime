@@ -324,7 +324,20 @@ def parse_tool_output(
             try:
                 parsed = json.loads(raw)
             except (TypeError, json.JSONDecodeError):
-                continue
+                # Recover comma-separated or unclosed multi-object tool calls:
+                # e.g. {"name":"Read","arguments":{...}, {"name":"Read","arguments":{...}}
+                recovered: list[dict[str, Any]] = []
+                decoder = json.JSONDecoder()
+                for m in re.finditer(r'\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"(?:arguments|parameters|input)"\s*:\s*', raw):
+                    try:
+                        args_obj, _ = decoder.raw_decode(raw[m.end():])
+                        if isinstance(args_obj, dict):
+                            recovered.append({"name": m.group(1), "arguments": args_obj})
+                    except Exception:
+                        continue
+                if not recovered:
+                    continue
+                parsed = recovered
         candidates = parsed if isinstance(parsed, list) else [parsed]
         parsed_calls: list[dict[str, Any]] = []
         for item in candidates:
