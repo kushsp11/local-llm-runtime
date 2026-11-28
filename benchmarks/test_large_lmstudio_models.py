@@ -22,7 +22,7 @@ from llmrt.models.safetensors_parser import SafetensorsParser
 from llmrt.storage.tensor_store import TensorStore
 from llmrt.tokenizer.hf_tokenizer import HFTokenizer
 
-LMSTUDIO_MODELS_DIR = Path("/Users/kushalparikh/.lmstudio/models")
+LMSTUDIO_MODELS_DIR = Path.home() / ".lmstudio" / "models"
 REPORT_PATH = Path("benchmarks/data/large_models_test_results.json")
 
 

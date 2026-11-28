@@ -179,7 +179,7 @@ def main() -> None:
     chat_cmd.add_argument("--repetition-penalty", type=float, default=1.1, help="Repetition penalty factor (default 1.1)")
 
     serve_cmd = sub.add_parser("serve", help="Start local OpenAI & Anthropic-compatible server with Web UI")
-    serve_cmd.add_argument("--model", type=str, default="/Users/kushalparikh/.lmstudio/models/lmstudio-community/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit", help="Model path")
+    serve_cmd.add_argument("--model", type=str, default=None, help="Model path")
     serve_cmd.add_argument("--host", type=str, default="127.0.0.1", help="Host address to bind (default: 127.0.0.1)")
     serve_cmd.add_argument("--port", type=int, default=8000, help="Port to bind")
     serve_cmd.add_argument("--budget-gb", type=float, default=2.0, help="Device memory budget in GB")
@@ -200,7 +200,7 @@ def main() -> None:
     serve_cmd.add_argument("--open-browser", action="store_true", help="Automatically open Web UI in browser on launch")
 
     ui_cmd = sub.add_parser("ui", help="Launch local Web UI & API server in browser")
-    ui_cmd.add_argument("--model", type=str, default="/Users/kushalparikh/.lmstudio/models/lmstudio-community/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit", help="Model path")
+    ui_cmd.add_argument("--model", type=str, default=None, help="Model path")
     ui_cmd.add_argument("--host", type=str, default="127.0.0.1", help="Host address to bind")
     ui_cmd.add_argument("--port", type=int, default=8000, help="Port to bind")
     ui_cmd.add_argument("--budget-gb", type=float, default=2.0, help="Device memory budget in GB")
