@@ -91,6 +91,11 @@ llmrt serve --budget-gb 4.0
 
 # Or launch the server and automatically open the Web UI in your default browser:
 llmrt ui --budget-gb 4.0
+
+# Launch Claude Code or Codex directly against the running llmrt server:
+llmrt launch claude
+llmrt launch codex
+llmrt launch codex_app
 ```
 
 The server provides:
