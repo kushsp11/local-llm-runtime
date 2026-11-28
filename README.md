@@ -24,6 +24,18 @@ When running models locally, available accelerator memory is often the hard bott
 
 ---
 
+## How `llmrt` Compares
+
+| Feature | `llmrt` | Typical Local Servers (Ollama / LM Studio / mlx-lm) |
+| :--- | :--- | :--- |
+| **Hard Device Memory Budget** | Explicit `--budget-gb` ceiling with dynamic eviction | Loads full model into RAM/VRAM or falls back to OS swap |
+| **Independent KV Cache Budget** | Separate `--kv-budget-mb` + StreamingLLM attention sinks | Coupled to context length; can OOM on long agent sessions |
+| **Large / MoE Models** | Streams active experts & tiers weights across NVMe → RAM → GPU | Requires model to fit in memory or stalls on OS paging |
+| **Coding Agent Integration** | Built-in `/v1/messages`, `/v1/responses`, `/v1/chat/completions` + `llmrt launch` | Usually OpenAI-only or requires external proxies/config |
+| **App-First Management** | Built-in Web UI for model loading, memory breakdown, and profiles | Separate desktop app or CLI-only |
+
+---
+
 ## Quickstart
 
 ### 1. Installation
