@@ -243,27 +243,34 @@ def tool_prompt(tools: list[dict[str, Any]], choice: Any = None) -> str:
 
 
 def _parse_qwen_function_call(text: str) -> list[dict[str, Any]]:
-    """Parse Qwen-style XML function calls:
-    <function=func_name>
-    <parameter=param1>val1</parameter>
-    <parameter=param2>val2</parameter>
-    </function>
-    """
+    """Parse Qwen-style XML function calls, including hybrid JSON-in-tag variants."""
     results: list[dict[str, Any]] = []
-    fn_pattern = re.compile(r"<function=([a-zA-Z0-9_\-]+)>(.*?)(?:</function>|$)", re.DOTALL)
+    fn_pattern = re.compile(r"<function=([a-zA-Z0-9_\-]+)(.*?)(?:</function>|$)", re.DOTALL)
     param_pattern = re.compile(r"<parameter=([a-zA-Z0-9_\-]+)>(.*?)(?:</parameter>|$)", re.DOTALL)
     for fn_match in fn_pattern.finditer(text):
         name = fn_match.group(1).strip()
-        body = fn_match.group(2)
-        args: dict[str, Any] = {}
-        for p_match in param_pattern.finditer(body):
-            p_name = p_match.group(1).strip()
-            p_val = p_match.group(2).strip()
-            try:
-                args[p_name] = json.loads(p_val)
-            except Exception:
-                args[p_name] = p_val
-        results.append({"name": name, "arguments": args})
+        rest = fn_match.group(2)
+        if rest.startswith(">"):
+            body = rest[1:]
+            args: dict[str, Any] = {}
+            for p_match in param_pattern.finditer(body):
+                p_name = p_match.group(1).strip()
+                p_val = p_match.group(2).strip()
+                try:
+                    args[p_name] = json.loads(p_val)
+                except Exception:
+                    args[p_name] = p_val
+            results.append({"name": name, "arguments": args})
+        else:
+            # Handle hybrid malformed tag: <function=Bash","arguments:{"command":"..."}\n</parameter>
+            brace_idx = rest.find("{")
+            if brace_idx != -1:
+                try:
+                    parsed_args, _ = json.JSONDecoder().raw_decode(rest[brace_idx:])
+                    if isinstance(parsed_args, dict):
+                        results.append({"name": name, "arguments": parsed_args})
+                except Exception:
+                    pass
     return results
 
 
