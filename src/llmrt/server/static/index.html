@@ -191,6 +191,10 @@
                 <input type="checkbox" id="speculative-toggle" onchange="toggleSpecControls(this.checked)" style="accent-color: var(--primary);">
                 <span>🚀 Speculative Decoding (Prompt-Lookup)</span>
               </label>
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; margin-top: 6px;" title="Expose model thinking/reasoning blocks to Claude Code & Codex">
+                <input type="checkbox" id="show-reasoning-toggle" style="accent-color: var(--primary);">
+                <span>🧠 Show Reasoning (Claude & Codex)</span>
+              </label>
             </div>
             <div class="control-help">Accelerates token generation by drafting $K$ candidate tokens via prompt n-grams.</div>
             <div id="spec-controls-box" style="display: none; margin-top: 8px; justify-content: space-between; align-items: center;">

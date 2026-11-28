@@ -50,7 +50,10 @@ class IntegrationsRoutesMixin:
         tools = normalize_tools(body.get("tools"), "anthropic")
         tool_choice = body.get("tool_choice")
 
-        include_reasoning = False
+        include_reasoning = bool(
+            getattr(self, "settings_manager", None)
+            and self.settings_manager.get_effective_settings(self.engine.model_name).show_reasoning
+        )
         if "include_reasoning" in body:
             include_reasoning = bool(body["include_reasoning"])
         elif "show_reasoning" in body:
@@ -147,7 +150,10 @@ class IntegrationsRoutesMixin:
         tools = normalize_tools(body.get("tools"), "responses")
         tool_choice = body.get("tool_choice")
 
-        include_reasoning = False
+        include_reasoning = bool(
+            getattr(self, "settings_manager", None)
+            and self.settings_manager.get_effective_settings(self.engine.model_name).show_reasoning
+        )
         if "include_reasoning" in body:
             include_reasoning = bool(body["include_reasoning"])
         elif "show_reasoning" in body:

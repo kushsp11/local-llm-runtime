@@ -38,6 +38,7 @@ class ModelSettings:
     repetition_penalty: float = 1.15
     pin_model: bool = False
     idle_ttl_minutes: int = 0
+    show_reasoning: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -72,6 +73,8 @@ class ModelSettings:
             filtered["speculative"] = bool(filtered["speculative"])
         if "pin_model" in filtered:
             filtered["pin_model"] = bool(filtered["pin_model"])
+        if "show_reasoning" in filtered:
+            filtered["show_reasoning"] = bool(filtered["show_reasoning"])
         return cls(**filtered)
 
 

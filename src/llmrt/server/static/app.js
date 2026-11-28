@@ -707,6 +707,10 @@ let chatHistory = [];
           toggleSpecControls(s.checked);
         }
       }
+      if (settings.show_reasoning !== undefined) {
+        const sr = document.getElementById('show-reasoning-toggle');
+        if (sr) sr.checked = !!settings.show_reasoning;
+      }
       if (settings.speculative_k) {
         const sk = document.getElementById('spec-k-select');
         if (sk) sk.value = String(settings.speculative_k);
@@ -801,6 +805,7 @@ let chatHistory = [];
         quant_group_size: parseInt(document.getElementById('quant-group-select')?.value || '64', 10),
         speculative: document.getElementById('speculative-toggle')?.checked || false,
         speculative_k: parseInt(document.getElementById('spec-k-select')?.value || '4', 10),
+        show_reasoning: document.getElementById('show-reasoning-toggle')?.checked || false,
         repetition_penalty: parseFloat(document.getElementById('rep-penalty').value),
         pin_model: document.getElementById('pin-model-toggle')?.checked || false,
         idle_ttl_minutes: parseInt(document.getElementById('idle-ttl-select')?.value || '0', 10)
@@ -835,6 +840,7 @@ let chatHistory = [];
         quant_group_size: parseInt(document.getElementById('quant-group-select')?.value || '64', 10),
         speculative: document.getElementById('speculative-toggle')?.checked || false,
         speculative_k: parseInt(document.getElementById('spec-k-select')?.value || '4', 10),
+        show_reasoning: document.getElementById('show-reasoning-toggle')?.checked || false,
         repetition_penalty: parseFloat(document.getElementById('rep-penalty').value),
         pin_model: document.getElementById('pin-model-toggle')?.checked || false,
         idle_ttl_minutes: parseInt(document.getElementById('idle-ttl-select')?.value || '0', 10)
@@ -1062,6 +1068,7 @@ let chatHistory = [];
         quant_group_size: parseInt(document.getElementById('quant-group-select')?.value || '64', 10),
         speculative: document.getElementById('speculative-toggle')?.checked || false,
         speculative_k: parseInt(document.getElementById('spec-k-select')?.value || '4', 10),
+        show_reasoning: document.getElementById('show-reasoning-toggle')?.checked || false,
         repetition_penalty: parseFloat(document.getElementById('rep-penalty').value),
         pin_model: document.getElementById('pin-model-toggle')?.checked || false,
         idle_ttl_minutes: parseInt(document.getElementById('idle-ttl-select')?.value || '0', 10),
