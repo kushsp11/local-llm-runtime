@@ -225,6 +225,14 @@ def main() -> None:
     pull_cmd.add_argument("repo_id", type=str, help="Hugging Face repo ID (e.g. mlx-community/Llama-3.2-3B-Instruct-4bit)")
     pull_cmd.add_argument("--dest", type=Path, default=None, help="Custom destination directory")
 
+    launch_cmd = sub.add_parser("launch", help="Launch Claude Code or Codex connected to local llmrt server")
+    launch_cmd.add_argument("client", choices=["claude", "codex", "codex_app"], help="Client to launch")
+    launch_cmd.add_argument("--host", type=str, default="127.0.0.1", help="llmrt server host (default: 127.0.0.1)")
+    launch_cmd.add_argument("--port", type=int, default=8000, help="llmrt server port (default: 8000)")
+    launch_cmd.add_argument("--model", type=str, default=None, help="Optional model name to pass to client")
+    launch_cmd.add_argument("--api-key", type=str, default=None, help="Optional API key (or set LLMRT_API_KEY)")
+    launch_cmd.add_argument("extra_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to the client")
+
     args = parser.parse_args()
 
     if args.command == "version":
@@ -496,6 +504,41 @@ def main() -> None:
             HFModelResolver.resolve(dest)
         except Exception:
             pass
+
+    elif args.command == "launch":
+        import shutil
+
+        base_url = f"http://{args.host}:{args.port}"
+        api_key = args.api_key or os.getenv("LLMRT_API_KEY") or "llmrt"
+        extra = [a for a in (args.extra_args or []) if a != "--"]
+        env = os.environ.copy()
+
+        if args.client == "claude":
+            binary = shutil.which("claude")
+            if not binary:
+                print("❌ 'claude' CLI not found in PATH.", file=sys.stderr)
+                sys.exit(1)
+            env["ANTHROPIC_BASE_URL"] = base_url
+            env["ANTHROPIC_API_KEY"] = api_key
+            if args.model:
+                env["ANTHROPIC_MODEL"] = args.model
+            os.execvpe(binary, [binary, *extra], env)
+        elif args.client == "codex":
+            binary = shutil.which("codex")
+            if not binary:
+                print("❌ 'codex' CLI not found in PATH.", file=sys.stderr)
+                sys.exit(1)
+            env["OPENAI_BASE_URL"] = f"{base_url}/v1"
+            env["OPENAI_API_KEY"] = api_key
+            cmd = [binary]
+            if args.model:
+                cmd.extend(["--model", args.model])
+            cmd.extend(extra)
+            os.execvpe(binary, cmd, env)
+        elif args.client == "codex_app":
+            env["OPENAI_BASE_URL"] = f"{base_url}/v1"
+            env["OPENAI_API_KEY"] = api_key
+            os.execvpe("open", ["open", "-a", "Codex", *extra], env)
 
 
 if __name__ == "__main__":
